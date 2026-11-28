@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     contract::{
-        REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_REDELEGATE_INACTIVE_BASE,
+        MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_REDELEGATE_INACTIVE_BASE,
         REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE, execute, instantiate,
         migrate, reply,
     },
@@ -774,6 +774,153 @@ fn queuing_unbond() {
         usteak_to_burn: Uint128::new(92876), // 23,456 + 69,420
         est_unbond_start_time: 269200,
     });
+}
+
+#[test]
+fn submit_batch_defers_while_unbonding_entries_are_full() {
+    let mut deps = setup_test();
+    let state = State::default();
+    let now = 10_000_000u64;
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    state.steak_minted.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
+    state
+        .pending_batch
+        .save(deps.as_mut().storage, &PendingBatch {
+            id: 8,
+            usteak_to_burn: Uint128::new(100),
+            est_unbond_start_time: 0,
+        })
+        .unwrap();
+    // Seven earlier batches are still unbonding: the 8th undelegation per validator would be
+    // refused by the staking module and fail the whole batch.
+    for id in 1..=MAX_UNBONDING_ENTRIES as u64 {
+        let batch = Batch {
+            id,
+            reconciled: false,
+            total_shares: Uint128::new(10),
+            amount_unclaimed: Uint128::new(10),
+            est_unbond_end_time: now + id,
+        };
+        previous_batches().save(deps.as_mut().storage, id, &batch).unwrap();
+    }
+
+    let env = mock_env_at_timestamp(now);
+    // Batches that can no longer be unbonding do not count: an old reconciled one, and an
+    // unreconciled one observed past maturity in an earlier block.
+    for (id, reconciled) in [(100u64, true), (101u64, false)] {
+        let batch = Batch {
+            id,
+            reconciled,
+            total_shares: Uint128::new(10),
+            amount_unclaimed: Uint128::new(10),
+            est_unbond_end_time: now - 1,
+        };
+        previous_batches().save(deps.as_mut().storage, id, &batch).unwrap();
+    }
+    crate::state::RECONCILE_OBSERVED_HEIGHTS
+        .save(deps.as_mut().storage, 101, &(env.block.height - 1))
+        .unwrap();
+
+    let res =
+        execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), ExecuteMsg::SubmitBatch {})
+            .unwrap();
+    assert!(res.messages.is_empty());
+    let deferred =
+        res.events.iter().find(|event| event.ty == "steakhub/submit_batch_deferred").unwrap();
+    assert_eq!(deferred.attributes, vec![
+        cosmwasm_std::Attribute::new("reason", "unbonding_entry_limit"),
+        cosmwasm_std::Attribute::new("in_flight", MAX_UNBONDING_ENTRIES.to_string()),
+        cosmwasm_std::Attribute::new("next_check_time", (now + 2).to_string()),
+        cosmwasm_std::Attribute::new(
+            "next_check_height",
+            env.block.height.saturating_add(1).to_string(),
+        ),
+    ]);
+    assert_eq!(state.pending_batch.load(deps.as_ref().storage).unwrap().id, 8);
+
+    // After a long halt, the first resumed block can be far past every completion timestamp but
+    // the entries still exist until that block's EndBlock. It records the observation and defers.
+    let mut resumed = mock_env_at_timestamp(now + 100);
+    let first = execute(
+        deps.as_mut(),
+        resumed.clone(),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    assert!(first.messages.is_empty());
+    for id in 1..=MAX_UNBONDING_ENTRIES as u64 {
+        assert_eq!(
+            crate::state::RECONCILE_OBSERVED_HEIGHTS.load(deps.as_ref().storage, id).unwrap(),
+            resumed.block.height
+        );
+    }
+
+    // A second transaction in the same block must still defer. The next block is safe because
+    // every observed matured entry has had an EndBlock opportunity to be removed.
+    let same_block = execute(
+        deps.as_mut(),
+        resumed.clone(),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    assert!(same_block.messages.is_empty());
+
+    resumed.block.height += 1;
+    execute(deps.as_mut(), resumed, mock_info("worker", &[]), ExecuteMsg::SubmitBatch {}).unwrap();
+}
+
+#[test]
+fn burning_stray_steak() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.steak_minted.save(deps.as_mut().storage, &Uint128::new(2000)).unwrap();
+    state
+        .pending_batch
+        .save(deps.as_mut().storage, &PendingBatch {
+            id: 1,
+            usteak_to_burn: Uint128::new(100),
+            est_unbond_start_time: 0,
+        })
+        .unwrap();
+    DEAD_SHARES.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
+    // The hub holds 1150: 100 queued for unbonding, 1000 dead shares, 50 sent to it directly.
+    deps.querier.set_bank_balances(&[Coin::new(1150, "factory/cosmos2contract/boneXYZ")]);
+
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("jake", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap_err();
+    assert_eq!(err, StdError::generic_err("unauthorized: sender is not owner"));
+
+    let err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("larry", &[Coin::new(1, "uxyz")]),
+        ExecuteMsg::BurnStraySteak {},
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("BurnStraySteak does not accept funds"));
+
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap();
+    assert_eq!(res.messages.len(), 1);
+    assert_eq!(res.events, vec![
+        cosmwasm_std::Event::new("steakhub/stray_steak_burned").add_attribute("amount", "50")
+    ]);
+    assert_eq!(state.steak_minted.load(deps.as_ref().storage).unwrap(), Uint128::new(1950));
+
+    // Queued tokens and dead shares alone are never stray.
+    deps.querier.set_bank_balances(&[Coin::new(1100, "factory/cosmos2contract/boneXYZ")]);
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap_err();
+    assert_eq!(err, StdError::generic_err("no stray derivative tokens to burn"));
 }
 
 #[test]

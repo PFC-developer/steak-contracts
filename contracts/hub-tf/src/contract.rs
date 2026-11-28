@@ -30,6 +30,10 @@ pub const REPLY_UNDELEGATE: u64 = 5;
 /// handler can say which redelegation the staking module refused.
 pub const REPLY_REDELEGATE_INACTIVE_BASE: u64 = 1_000;
 pub const REDELEGATE_INACTIVE_DEFAULT_LIMIT: u32 = 25;
+/// The staking module's default `MaxEntries`: at most this many unbonding entries may be pending
+/// per (delegator, validator). Each batch undelegates from a validator at most once, so this also
+/// bounds the batches that may be unbonding at the same time.
+pub const MAX_UNBONDING_ENTRIES: usize = 7;
 pub const REDELEGATE_INACTIVE_MAX_LIMIT: u32 = 50;
 pub const SPECIAL_SEND_MESSAGE_TO_TRANSFER: &str = "PFC_TRANSFER_NOT_SEND";
 
@@ -91,6 +95,12 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             validator_from,
             validator_to,
         } => execute::redelegate(deps, env, info.sender, validator_from, validator_to),
+        ExecuteMsg::BurnStraySteak {} => {
+            if !info.funds.is_empty() {
+                return Err(StdError::generic_err("BurnStraySteak does not accept funds"));
+            }
+            execute::burn_stray_steak(deps, env, info.sender)
+        },
         ExecuteMsg::ReinvestIdle {
             amount,
         } => {
