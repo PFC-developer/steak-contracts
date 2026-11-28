@@ -129,8 +129,8 @@ pub fn register_steak_token(deps: DepsMut, response: SubMsgResponse) -> StdResul
 ///
 /// To save gas for users, now we simply delegate all deposited Luna to the validator with the
 /// smallest amount of delegation. If delegations become severely unbalance as a result of this
-/// (e.g. when a single user makes a very big deposit), anyone can invoke `ExecuteMsg::Rebalance`
-/// to balance the delegations.
+/// (e.g. when a single user makes a very big deposit), the owner can invoke
+/// `ExecuteMsg::Rebalance` to balance the delegations.
 pub fn bond(
     deps: DepsMut,
     env: Env,
@@ -153,6 +153,7 @@ pub fn bond(
     // The code for linear search is a bit uglier than using `sort_by` but cheaper: O(n) vs O(n *
     // log(n))
     let all_delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let validators = bonded_targets(&deps.querier, validators, &[])?;
     let delegations = query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
 
     let mut validator = &delegations[0].validator;
@@ -513,6 +514,50 @@ fn reinvest_excluding(deps: DepsMut, env: Env, exclude: &[String]) -> StdResult<
     Ok(response)
 }
 
+/// The validators new stake should go to: the active set, narrowed to those the chain currently
+/// has bonded (`StakingQuery::AllValidators` returns only the bonded set). Stake on a jailed or
+/// unbonded validator earns nothing, and the smallest delegation, which bonds and reinvests
+/// target, is often exactly such a slashed validator. Refuse to move stake when none is bonded:
+/// falling back would silently send funds to validators that earn no rewards.
+pub(crate) fn bonded_targets(
+    querier: &cosmwasm_std::QuerierWrapper,
+    active: Vec<String>,
+    exclude: &[String],
+) -> StdResult<Vec<String>> {
+    let bonded: std::collections::HashSet<String> =
+        querier.query_all_validators()?.into_iter().map(|v| v.address).collect();
+    let targets: Vec<String> =
+        active.into_iter().filter(|v| bonded.contains(v) && !exclude.contains(v)).collect();
+    if targets.is_empty() {
+        return Err(StdError::generic_err("cannot send stake without a bonded active validator"));
+    }
+    Ok(targets)
+}
+
+/// Dispatch redelegations as isolated submessages (reply ids from `REPLY_REDELEGATE_INACTIVE_BASE`)
+/// so one the staking module refuses is skipped and reported instead of reverting the rest.
+fn isolated_redelegations(redelegations: &[Redelegation]) -> (Vec<SubMsg>, Vec<Event>) {
+    redelegations
+        .iter()
+        .enumerate()
+        .map(|(index, rd)| {
+            (
+                SubMsg {
+                    id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
+                    msg: rd.to_cosmos_msg(),
+                    gas_limit: None,
+                    reply_on: REDELEGATE_INACTIVE_REPLY_ON,
+                },
+                Event::new("steakhub/redelegation_planned")
+                    .add_attribute("index", index.to_string())
+                    .add_attribute("validator_from", &rd.src)
+                    .add_attribute("validator_to", &rd.dst)
+                    .add_attribute("amount", rd.amount.to_string()),
+            )
+        })
+        .unzip()
+}
+
 /// What the backing that bonds are priced against holds beyond delegated stake: the holders'
 /// after-fee share of rewards not yet restaked (recorded ones, as far as the balance backs them,
 /// plus those still accruing on each delegation). Only what the contract tracks counts: untracked
@@ -631,14 +676,7 @@ pub(crate) fn bonded_active_targets(
     exclude: &[String],
 ) -> StdResult<Vec<String>> {
     let active = State::default().validators_active.load(deps.storage)?;
-    let bonded: Vec<String> =
-        deps.querier.query_all_validators()?.into_iter().map(|v| v.address).collect();
-    let targets: Vec<String> =
-        active.into_iter().filter(|v| bonded.contains(v) && !exclude.contains(v)).collect();
-    if targets.is_empty() {
-        return Err(StdError::generic_err("cannot reinvest without a bonded active validator"));
-    }
-    Ok(targets)
+    bonded_targets(&deps.querier, active, exclude)
 }
 
 /// Native sitting in the contract that nothing accounts for: not delegated, not recorded as
@@ -708,7 +746,11 @@ pub fn reinvest_idle(
     let tracked_backing = Uint128::new(total_delegated(&all_delegations)?).checked_add(pending)?;
     let dead_shares = compute_idle_sweep_shares(share_supply, amount, tracked_backing)?;
 
-    let validators = bonded_active_targets(deps.as_ref(), &[])?;
+    let validators = state.validators_active.load(deps.storage)?;
+    if validators.is_empty() {
+        return Err(StdError::generic_err("cannot reinvest without an active validator"));
+    }
+    let validators = bonded_targets(&deps.querier, validators, &[])?;
     let target_delegations =
         query_delegations(&deps.querier, &validators, &env.contract.address, &idle.denom)?;
     let target =
@@ -1576,31 +1618,40 @@ pub fn withdraw_unbonded(
 // Ownership and management logics
 //--------------------------------------------------------------------------------------------------
 
-pub fn rebalance(deps: DepsMut, env: Env, minimum: Uint128) -> StdResult<Response> {
+/// Owner only. Even out stake across the active validators the chain has bonded, draining
+/// validators that are paused, removed, or not bonded. Each move is an isolated submessage (see
+/// `RedelegateInactive`), and at most `REDELEGATE_INACTIVE_MAX_LIMIT` moves are sent per call.
+///
+/// Owner only because every redelegation locks its destination as a redelegation source for an
+/// unbonding period; a permissionless caller could otherwise keep the owner from moving stake off
+/// a validator.
+pub fn rebalance(deps: DepsMut, env: Env, sender: Addr, minimum: Uint128) -> StdResult<Response> {
     let state = State::default();
-    //let validators = state.validators.load(deps.storage)?;
+    state.assert_owner(deps.storage, &sender)?;
+
     let validators_active = state.validators_active.load(deps.storage)?;
     if validators_active.is_empty() {
         return Err(StdError::generic_err("cannot rebalance without an active validator"));
     }
+    let targets = bonded_targets(&deps.querier, validators_active, &[])?;
 
+    let denom = state.denom.load(deps.storage)?;
     let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let mut new_redelegations =
+        compute_redelegations_for_rebalancing(targets, &delegations, minimum, &denom);
+    new_redelegations.truncate(REDELEGATE_INACTIVE_MAX_LIMIT as usize);
 
-    let new_redelegations =
-        compute_redelegations_for_rebalancing(validators_active, &delegations, minimum);
-
-    let redelegate_submsgs = new_redelegations
-        .iter()
-        .map(|rd| SubMsg::reply_on_success(rd.to_cosmos_msg(), REPLY_REGISTER_RECEIVED_COINS))
-        .collect::<Vec<_>>();
-
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     let amount: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
-
-    let event = Event::new("steakhub/rebalanced").add_attribute("amount_moved", amount.to_string());
+    events.push(
+        Event::new("steakhub/rebalanced")
+            .add_attribute("amount_planned", amount.to_string())
+            .add_attribute("redelegations", new_redelegations.len().to_string()),
+    );
 
     Ok(Response::new()
-        .add_submessages(redelegate_submsgs)
-        .add_event(event)
+        .add_submessages(submsgs)
+        .add_events(events)
         .add_attribute("action", "steakhub/rebalance"))
 }
 
@@ -1710,23 +1761,7 @@ pub fn redelegate_inactive(
         .sum();
     let planned_total: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
 
-    let mut submsgs = Vec::with_capacity(new_redelegations.len());
-    let mut events = Vec::with_capacity(new_redelegations.len() + 1);
-    for (index, rd) in new_redelegations.iter().enumerate() {
-        submsgs.push(SubMsg {
-            id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
-            msg: rd.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: REDELEGATE_INACTIVE_REPLY_ON,
-        });
-        events.push(
-            Event::new("steakhub/redelegation_planned")
-                .add_attribute("index", index.to_string())
-                .add_attribute("validator_from", &rd.src)
-                .add_attribute("validator_to", &rd.dst)
-                .add_attribute("amount", rd.amount.to_string()),
-        );
-    }
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     events.push(
         Event::new("steakhub/redelegated_inactive")
             .add_attribute("redelegations", new_redelegations.len().to_string())
@@ -1791,7 +1826,7 @@ pub fn remove_validator(
     state.assert_owner(deps.storage, &sender)?;
     let denom = state.denom.load(deps.storage)?;
 
-    let validators = state.validators.update(deps.storage, |mut validators| {
+    state.validators.update(deps.storage, |mut validators| {
         if !validators.contains(&validator) {
             return Err(StdError::generic_err("validator is not already whitelisted"));
         }
@@ -1806,23 +1841,30 @@ pub fn remove_validator(
     let mut validators_active = state.validators_active.load(deps.storage)?;
     validators_active.retain(|v| *v != validator);
     state.validators_active.save(deps.storage, &validators_active)?;
-
-    let delegations = query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
+    // Only stake that is actually there needs a destination: a validator holding nothing is
+    // removed even when no active validator is bonded right now.
     let delegation_to_remove =
         query_delegation(&deps.querier, &validator, &env.contract.address, &denom)?;
-    let new_redelegations =
-        compute_redelegations_for_removal(&delegation_to_remove, &delegations, &denom);
-
-    let redelegate_submsgs = new_redelegations
-        .iter()
-        .map(|d| SubMsg::reply_on_success(d.to_cosmos_msg(), REPLY_REGISTER_RECEIVED_COINS))
-        .collect::<Vec<_>>();
-
-    let event = Event::new("steak/validator_removed").add_attribute("validator", validator);
+    let (submsgs, mut events) = if delegation_to_remove.amount == 0 {
+        (vec![], vec![])
+    } else {
+        // Spread the removed stake over the active validators the chain has bonded, never onto a
+        // paused or jailed one. Each move is isolated (see `RedelegateInactive`): one the staking
+        // module refuses is skipped and reported, and what stays on the removed (now inactive)
+        // validator can be moved later with `RedelegateInactive`.
+        let validators = bonded_targets(&deps.querier, validators_active, &[])?;
+        let delegations =
+            query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
+        let mut new_redelegations =
+            compute_redelegations_for_removal(&delegation_to_remove, &delegations, &denom);
+        new_redelegations.truncate(REDELEGATE_INACTIVE_MAX_LIMIT as usize);
+        isolated_redelegations(&new_redelegations)
+    };
+    events.push(Event::new("steak/validator_removed").add_attribute("validator", validator));
 
     Ok(Response::new()
-        .add_submessages(redelegate_submsgs)
-        .add_event(event)
+        .add_submessages(submsgs)
+        .add_events(events)
         .add_attribute("action", "steakhub/remove_validator"))
 }
 
@@ -2024,14 +2066,31 @@ pub fn set_base_denom(deps: DepsMut, sender: Addr, new_denom: String) -> StdResu
     Ok(Response::new().add_event(event).add_attribute("action", "steakhub/set_base_denom"))
 }
 
-pub fn return_denom(deps: DepsMut, _env: Env, _funds: Vec<Coin>) -> StdResult<Response> {
+/// The dust collector hands back swapped reward dust. Record the native part as rewards so the
+/// next harvest reinvests it for holders, as hub-tf does; left unrecorded it would sit as idle
+/// balance, and sweeping idle (`ReinvestIdle`) locks it instead of crediting holders.
+pub fn return_denom(deps: DepsMut, _env: Env, funds: Vec<Coin>) -> StdResult<Response> {
     let state = State::default();
 
-    if let Some(_dust_addr) = state.dust_collector.load(deps.storage)? {
-        Ok(Response::new().add_attribute("dust", "returned"))
-    } else {
-        Err(StdError::generic_err("No dust collector set"))
+    if state.dust_collector.load(deps.storage)?.is_none() {
+        return Err(StdError::generic_err("No dust collector set"));
     }
+    let denom = state.denom.load(deps.storage)?;
+    let returned: Uint128 = funds.iter().filter(|c| c.denom == denom).map(|c| c.amount).sum();
+    if !returned.is_zero() {
+        state.unlocked_coins.update(deps.storage, |coins| -> StdResult<_> {
+            let mut coins = Coins(coins);
+            coins.add(&Coin::new(returned.u128(), &denom))?;
+            Ok(coins.0)
+        })?;
+    }
+    Ok(Response::new()
+        .add_event(
+            Event::new("steakhub/dust_returned")
+                .add_attribute("denom", &denom)
+                .add_attribute("recorded", returned),
+        )
+        .add_attribute("dust", "returned"))
 }
 
 pub fn redelegate(
