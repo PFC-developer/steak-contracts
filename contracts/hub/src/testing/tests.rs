@@ -3240,6 +3240,7 @@ fn migration_shares_an_unattributable_shortfall_pro_rata() {
             .add_attribute("native_reserved", "2200")
             .add_attribute("pool_written_down", "500")
             .add_attribute("unlocked", "0")
+            .add_attribute("unlocked_written_off", "0")
     ]);
 
     // 500 shared over 1000 / 1000 / 700: floor(500 * 1000 / 2700) = 185, then 370 - 185 = 185,
@@ -3554,6 +3555,95 @@ fn withdrawing_a_batch_observed_earlier_asks_for_reconcile() {
         StdError::generic_err(
             "batch(es) 1 matured and await Reconcile; call Reconcile, then withdraw"
         )
+    );
+}
+
+#[test]
+fn a_deficit_larger_than_the_batches_is_written_off_the_recorded_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    // Batch 1 expects 100 and 200 of rewards are recorded, but only 50 is held: 250 missing, of
+    // which the batch can absorb only its 100.
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(100),
+        amount_unclaimed: Uint128::new(100),
+        est_unbond_end_time: 20000,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(200, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(50, "uxyz")]);
+    observe_and_reconcile(&mut deps, 30000);
+    assert_eq!(
+        state.previous_batches.load(deps.as_ref().storage, 1u64).unwrap().amount_unclaimed,
+        Uint128::zero()
+    );
+    // The other 150 is gone from the recorded rewards, not carried over.
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        50, "uxyz"
+    )]);
+
+    // Batch 2, expecting 300, is paid in full: it must not be charged for the earlier gap.
+    let batch = Batch {
+        id: 2,
+        reconciled: false,
+        total_shares: Uint128::new(300),
+        amount_unclaimed: Uint128::new(300),
+        est_unbond_end_time: 40000,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(50 + 300, "uxyz")]);
+    observe_and_reconcile(&mut deps, 50000);
+    assert_eq!(
+        state.previous_batches.load(deps.as_ref().storage, 2u64).unwrap().amount_unclaimed,
+        Uint128::new(300)
+    );
+}
+
+#[test]
+fn migration_writes_an_excess_deficit_off_the_recorded_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    // The reserve migration sees the same deficit shape as Reconcile: its legacy pool holds 100,
+    // rewards claim another 200, and only 50 native exists. The pool can absorb only 100.
+    state
+        .previous_batches
+        .save(deps.as_mut().storage, 1, &Batch {
+            id: 1,
+            reconciled: true,
+            total_shares: Uint128::new(100),
+            amount_unclaimed: Uint128::new(100),
+            est_unbond_end_time: 10000,
+        })
+        .unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(200, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(50, "uxyz")]);
+    NATIVE_RESERVED.remove(deps.as_mut().storage);
+
+    let res = migrate(deps.as_mut(), mock_env(), Default::default()).unwrap();
+    assert!(res.attributes.iter().any(|a| a.key == "unlocked_written_off" && a.value == "150"));
+    assert_eq!(NATIVE_RESERVED.load(deps.as_ref().storage).unwrap(), Uint128::zero());
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        50, "uxyz"
+    )]);
+
+    // A later batch that is paid in full must not inherit the migration-time loss.
+    state
+        .previous_batches
+        .save(deps.as_mut().storage, 2, &Batch {
+            id: 2,
+            reconciled: false,
+            total_shares: Uint128::new(300),
+            amount_unclaimed: Uint128::new(300),
+            est_unbond_end_time: 40000,
+        })
+        .unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(350, "uxyz")]);
+    observe_and_reconcile(&mut deps, 50000);
+    assert_eq!(
+        state.previous_batches.load(deps.as_ref().storage, 2).unwrap().amount_unclaimed,
+        Uint128::new(300)
     );
 }
 

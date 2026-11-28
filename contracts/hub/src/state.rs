@@ -53,6 +53,10 @@ pub(crate) struct ReserveInit {
     /// operators can audit it, since an overstated figure deepens the pool's shortfall.
     #[serde(default)]
     pub unlocked: Uint128,
+    /// Recorded rewards that were not backed by the balance after the pool had absorbed all it
+    /// could. Written off when the accounting snapshot is taken so the loss cannot carry forward.
+    #[serde(default)]
+    pub unlocked_written_off: Uint128,
 }
 
 pub(crate) const RESERVE_INIT: Item<ReserveInit> = Item::new("reserve_init_001");
