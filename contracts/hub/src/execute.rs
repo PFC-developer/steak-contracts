@@ -18,9 +18,9 @@ use pfc_steak::{
 
 use crate::{
     contract::{
-        REDELEGATE_INACTIVE_DEFAULT_LIMIT, REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN,
-        REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH,
-        REPLY_UNDELEGATE,
+        MATURED_ENTRY_GRACE_SECONDS, MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_DEFAULT_LIMIT,
+        REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE,
+        REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE,
     },
     helpers::{
         get_denom_balance, latest_unbond_completion, parse_received_fund, query_all_delegations,
@@ -931,6 +931,40 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
     Ok(response.add_attributes(registered.attributes))
 }
 
+/// The staking module refuses an undelegation once `MAX_UNBONDING_ENTRIES` are pending for the
+/// same validator, which would fail the whole batch. Refuse (with the time it can be retried)
+/// while that many earlier batches are still unbonding, counting each until
+/// `MATURED_ENTRY_GRACE_SECONDS` past its end. Only unreconciled
+/// batches can still be unbonding, so the scan stays small. `queue_unbond` tolerates the error,
+/// so requests keep queueing into the pending batch meanwhile.
+fn assert_unbonding_entries_free(
+    storage: &dyn cosmwasm_std::Storage,
+    current_time: u64,
+) -> StdResult<()> {
+    let mut in_flight: Vec<u64> = vec![];
+    for item in State::default().previous_batches.idx.reconciled.prefix(false.into()).range(
+        storage,
+        None,
+        None,
+        Order::Ascending,
+    ) {
+        let (_, batch) = item?;
+        let end = batch.est_unbond_end_time.saturating_add(MATURED_ENTRY_GRACE_SECONDS);
+        if end >= current_time {
+            in_flight.push(end);
+        }
+    }
+    if in_flight.len() >= MAX_UNBONDING_ENTRIES {
+        in_flight.sort_unstable();
+        return Err(StdError::generic_err(format!(
+            "{} unbonding batches are still in flight; batch can be submitted after {}",
+            in_flight.len(),
+            in_flight[in_flight.len() - MAX_UNBONDING_ENTRIES] + 1
+        )));
+    }
+    Ok(())
+}
+
 pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
     let state = State::default();
     let denom = state.denom.load(deps.storage)?;
@@ -948,6 +982,8 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
     if pending_batch.usteak_to_burn.is_zero() {
         return Err(StdError::generic_err("cannot submit an empty unbond batch"));
     }
+
+    assert_unbonding_entries_free(deps.storage, current_time)?;
 
     let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
     let usteak_supply = query_cw20_total_supply(&deps.querier, &steak_token)?;
@@ -1587,6 +1623,36 @@ pub fn rebalance(deps: DepsMut, env: Env, minimum: Uint128) -> StdResult<Respons
         .add_submessages(redelegate_submsgs)
         .add_event(event)
         .add_attribute("action", "steakhub/rebalance"))
+}
+
+/// See `ExecuteMsg::BurnStraySteak`.
+pub fn burn_stray_steak(deps: DepsMut, env: Env, sender: Addr) -> StdResult<Response> {
+    let state = State::default();
+    state.assert_owner(deps.storage, &sender)?;
+    let steak_token = state.steak_token.load(deps.storage)?;
+    let held: cw20::BalanceResponse =
+        deps.querier.query_wasm_smart(&steak_token, &cw20::Cw20QueryMsg::Balance {
+            address: env.contract.address.to_string(),
+        })?;
+    // Tokens queued in the pending batch are burned when it is submitted; dead shares are held
+    // by the hub on purpose (see `compute_first_mint`). Neither is stray.
+    let queued = state.pending_batch.load(deps.storage)?.usteak_to_burn;
+    let dead = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
+    let stray = held.balance.saturating_sub(queued).saturating_sub(dead);
+    if stray.is_zero() {
+        return Err(StdError::generic_err("no stray derivative tokens to burn"));
+    }
+
+    Ok(Response::new()
+        .add_message(CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: steak_token.into(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Burn {
+                amount: stray,
+            })?,
+            funds: vec![],
+        }))
+        .add_event(Event::new("steakhub/stray_steak_burned").add_attribute("amount", stray))
+        .add_attribute("action", "steakhub/burn_stray_steak"))
 }
 
 pub fn add_validator(deps: DepsMut, sender: Addr, validator: String) -> StdResult<Response> {

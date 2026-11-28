@@ -126,6 +126,10 @@ pub enum ExecuteMsg {
         validator_from: String,
         validator_to: String,
     },
+    /// Owner only. Burn derivative tokens the hub holds beyond those queued for unbonding and its
+    /// dead shares: tokens sent to the hub directly instead of through unbond can never be
+    /// redeemed, so burning them returns their backing to the remaining holders.
+    BurnStraySteak {},
     /// Owner only. Delegate native that sits in the contract unaccounted for (see
     /// `QueryMsg::IdleFunds`). Proportional dead shares are locked in the hub at the same time, so
     /// the sweep does not move the exchange rate: the swept value does not go to current holders
