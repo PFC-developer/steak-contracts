@@ -20,9 +20,9 @@ use super::{
 };
 use crate::{
     contract::{
-        MATURED_ENTRY_GRACE_SECONDS, MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_MAX_LIMIT,
-        REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS,
-        REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE, execute, instantiate, migrate, reply,
+        MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN,
+        REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH,
+        REPLY_UNDELEGATE, execute, instantiate, migrate, reply,
     },
     helpers::{parse_coin, parse_received_fund},
     math::{
@@ -994,42 +994,71 @@ fn submit_batch_defers_while_unbonding_entries_are_full() {
         state.previous_batches.save(deps.as_mut().storage, id, &batch).unwrap();
     }
 
+    let env = mock_env_at_timestamp(now);
     // Batches that can no longer be unbonding do not count: an old reconciled one, and an
-    // unreconciled one past its end and the grace.
+    // unreconciled one observed past maturity in an earlier block.
     for (id, reconciled) in [(100u64, true), (101u64, false)] {
         let batch = Batch {
             id,
             reconciled,
             total_shares: Uint128::new(10),
             amount_unclaimed: Uint128::new(10),
-            est_unbond_end_time: now - MATURED_ENTRY_GRACE_SECONDS - 1,
+            est_unbond_end_time: now - 1,
         };
         state.previous_batches.save(deps.as_mut().storage, id, &batch).unwrap();
     }
+    crate::state::RECONCILE_OBSERVED_HEIGHTS
+        .save(deps.as_mut().storage, 101, &(env.block.height - 1))
+        .unwrap();
 
-    let err = execute(
-        deps.as_mut(),
-        mock_env_at_timestamp(now),
-        mock_info("worker", &[]),
-        ExecuteMsg::SubmitBatch {},
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        StdError::generic_err(format!(
-            "7 unbonding batches are still in flight; batch can be submitted after {}",
-            now + 1 + MATURED_ENTRY_GRACE_SECONDS + 1
-        ))
-    );
+    let res =
+        execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), ExecuteMsg::SubmitBatch {})
+            .unwrap();
+    assert!(res.messages.is_empty());
+    let deferred =
+        res.events.iter().find(|event| event.ty == "steakhub/submit_batch_deferred").unwrap();
+    assert_eq!(deferred.attributes, vec![
+        cosmwasm_std::Attribute::new("reason", "unbonding_entry_limit"),
+        cosmwasm_std::Attribute::new("in_flight", MAX_UNBONDING_ENTRIES.to_string()),
+        cosmwasm_std::Attribute::new("next_check_time", (now + 2).to_string()),
+        cosmwasm_std::Attribute::new(
+            "next_check_height",
+            env.block.height.saturating_add(1).to_string(),
+        ),
+    ]);
+    assert_eq!(state.pending_batch.load(deps.as_ref().storage).unwrap().id, 8);
 
-    // Once the oldest has matured (plus the grace), the batch goes through.
-    execute(
+    // After a long halt, the first resumed block can be far past every completion timestamp but
+    // the entries still exist until that block's EndBlock. It records the observation and defers.
+    let mut resumed = mock_env_at_timestamp(now + 100);
+    let first = execute(
         deps.as_mut(),
-        mock_env_at_timestamp(now + 1 + MATURED_ENTRY_GRACE_SECONDS + 1),
+        resumed.clone(),
         mock_info("worker", &[]),
         ExecuteMsg::SubmitBatch {},
     )
     .unwrap();
+    assert!(first.messages.is_empty());
+    for id in 1..=MAX_UNBONDING_ENTRIES as u64 {
+        assert_eq!(
+            crate::state::RECONCILE_OBSERVED_HEIGHTS.load(deps.as_ref().storage, id).unwrap(),
+            resumed.block.height
+        );
+    }
+
+    // A second transaction in the same block must still defer. The next block is safe because
+    // every observed matured entry has had an EndBlock opportunity to be removed.
+    let same_block = execute(
+        deps.as_mut(),
+        resumed.clone(),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    assert!(same_block.messages.is_empty());
+
+    resumed.block.height += 1;
+    execute(deps.as_mut(), resumed, mock_info("worker", &[]), ExecuteMsg::SubmitBatch {}).unwrap();
 }
 
 #[test]
@@ -1053,6 +1082,15 @@ fn burning_stray_steak() {
         execute(deps.as_mut(), mock_env(), mock_info("jake", &[]), ExecuteMsg::BurnStraySteak {})
             .unwrap_err();
     assert_eq!(err, StdError::generic_err("unauthorized: sender is not owner"));
+
+    let err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("larry", &[Coin::new(1, "uxyz")]),
+        ExecuteMsg::BurnStraySteak {},
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("BurnStraySteak does not accept funds"));
 
     let res =
         execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::BurnStraySteak {})

@@ -128,9 +128,10 @@ pub enum ExecuteMsg {
         validator_from: String,
         validator_to: String,
     },
-    /// Owner only. Burn derivative tokens the hub holds beyond those queued for unbonding and its
-    /// dead shares: tokens sent to the hub directly instead of through unbond can never be
-    /// redeemed, so burning them returns their backing to the remaining holders.
+    /// Owner only; does not accept funds. Burn derivative tokens the hub holds beyond those queued
+    /// for unbonding and its dead shares: tokens sent to the hub directly instead of through
+    /// unbond can never be redeemed, so burning them returns their backing to the remaining
+    /// holders.
     BurnStraySteak {},
     /// Owner only. Delegate native that sits in the contract unaccounted for (see
     /// `QueryMsg::IdleFunds`). Proportional dead shares are locked in the hub at the same time, so
@@ -172,7 +173,10 @@ pub enum ExecuteMsg {
     /// funds. Refused before the batch's `est_unbond_start_time`. After it, an empty batch is not
     /// submitted: its start time moves one `epoch_period` past now (same batch id, event
     /// `steakhub/empty_batch_skipped`), so a keeper calling this every epoch never fails and the
-    /// next request still waits for others.
+    /// next request still waits for others. If seven earlier batches may still occupy the staking
+    /// module's unbonding entries, submission is deferred without messages and emits
+    /// `steakhub/submit_batch_deferred`; a matured entry remains occupied until it was observed in
+    /// an earlier block.
     SubmitBatch {},
     /// Set unbond period
     SetUnbondPeriod {

@@ -18,9 +18,9 @@ use pfc_steak::{
 
 use crate::{
     contract::{
-        MATURED_ENTRY_GRACE_SECONDS, MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_DEFAULT_LIMIT,
-        REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE,
-        REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE,
+        MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_DEFAULT_LIMIT, REDELEGATE_INACTIVE_MAX_LIMIT,
+        REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS,
+        REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE,
     },
     helpers::{
         get_denom_balance, latest_unbond_completion, parse_received_fund, query_all_delegations,
@@ -973,17 +973,20 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
     Ok(response.add_attributes(registered.attributes))
 }
 
-/// The staking module refuses an undelegation once `MAX_UNBONDING_ENTRIES` are pending for the
-/// same validator, which would fail the whole batch. Refuse (with the time it can be retried)
-/// while that many earlier batches are still unbonding, counting each until
-/// `MATURED_ENTRY_GRACE_SECONDS` past its end. Only unreconciled
-/// batches can still be unbonding, so the scan stays small. `queue_unbond` tolerates the error,
-/// so requests keep queueing into the pending batch meanwhile.
-fn assert_unbonding_entries_free(
-    storage: &dyn cosmwasm_std::Storage,
-    current_time: u64,
-) -> StdResult<()> {
+/// The staking module removes a matured unbonding entry at EndBlock. A timestamp grace is not
+/// enough after a chain halt: the first resumed block can be arbitrarily far past the completion
+/// time while the entry still exists until that block ends. Count a matured batch until it was
+/// observed in an earlier block, using the same observation map as `Reconcile`.
+///
+/// Deferral returns `Ok` so newly observed heights persist. The pending batch stays unchanged and
+/// can be retried in a later block; `queue_unbond` therefore keeps accepting requests meanwhile.
+fn defer_if_unbonding_entries_full(
+    storage: &mut dyn cosmwasm_std::Storage,
+    env: &Env,
+) -> StdResult<Option<Response>> {
+    let current_time = env.block.time.seconds();
     let mut in_flight: Vec<u64> = vec![];
+    let mut newly_matured: Vec<u64> = vec![];
     for item in State::default().previous_batches.idx.reconciled.prefix(false.into()).range(
         storage,
         None,
@@ -991,20 +994,41 @@ fn assert_unbonding_entries_free(
         Order::Ascending,
     ) {
         let (_, batch) = item?;
-        let end = batch.est_unbond_end_time.saturating_add(MATURED_ENTRY_GRACE_SECONDS);
-        if end >= current_time {
-            in_flight.push(end);
+        if current_time <= batch.est_unbond_end_time {
+            in_flight.push(batch.est_unbond_end_time);
+            continue;
+        }
+        match RECONCILE_OBSERVED_HEIGHTS.may_load(storage, batch.id)? {
+            Some(observed_height) if env.block.height > observed_height => {},
+            Some(_) => in_flight.push(batch.est_unbond_end_time),
+            None => {
+                in_flight.push(batch.est_unbond_end_time);
+                newly_matured.push(batch.id);
+            },
         }
     }
-    if in_flight.len() >= MAX_UNBONDING_ENTRIES {
-        in_flight.sort_unstable();
-        return Err(StdError::generic_err(format!(
-            "{} unbonding batches are still in flight; batch can be submitted after {}",
-            in_flight.len(),
-            in_flight[in_flight.len() - MAX_UNBONDING_ENTRIES] + 1
-        )));
+    if in_flight.len() < MAX_UNBONDING_ENTRIES {
+        return Ok(None);
     }
-    Ok(())
+    for id in newly_matured {
+        RECONCILE_OBSERVED_HEIGHTS.save(storage, id, &env.block.height)?;
+    }
+    in_flight.sort_unstable();
+    let next_check_time = in_flight[in_flight.len() - MAX_UNBONDING_ENTRIES].saturating_add(1);
+    Ok(Some(
+        Response::new()
+            .add_event(
+                Event::new("steakhub/submit_batch_deferred")
+                    .add_attribute("reason", "unbonding_entry_limit")
+                    .add_attribute("in_flight", in_flight.len().to_string())
+                    .add_attribute("next_check_time", next_check_time.to_string())
+                    .add_attribute(
+                        "next_check_height",
+                        env.block.height.saturating_add(1).to_string(),
+                    ),
+            )
+            .add_attribute("action", "steakhub/submit_batch"),
+    ))
 }
 
 pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
@@ -1040,7 +1064,9 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
             .add_attribute("action", "steakhub/submit_batch"));
     }
 
-    assert_unbonding_entries_free(deps.storage, current_time)?;
+    if let Some(response) = defer_if_unbonding_entries_full(deps.storage, &env)? {
+        return Ok(response);
+    }
 
     let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
     let usteak_supply = query_cw20_total_supply(&deps.querier, &steak_token)?;
