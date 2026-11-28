@@ -1429,6 +1429,7 @@ pub(crate) fn prepare_native_reserved_initialization(
             reserved,
             written_down: Uint128::zero(),
             unlocked: Uint128::zero(),
+            unlocked_written_off: Uint128::zero(),
         });
     }
 
@@ -1472,6 +1473,8 @@ pub(crate) enum ReserveInitStep {
         written_down: Uint128,
         /// Recorded rewards held out of the pool (zero if the reserve already existed).
         unlocked: Uint128,
+        /// Recorded rewards whose claimed balance did not exist.
+        unlocked_written_off: Uint128,
     },
 }
 
@@ -1492,16 +1495,19 @@ pub(crate) fn reserve_initialization_event(step: &ReserveInitStep) -> Event {
             .add_attribute("owed", init.owed)
             .add_attribute("shortfall", init.shortfall)
             .add_attribute("unlocked", init.unlocked)
+            .add_attribute("unlocked_written_off", init.unlocked_written_off)
             .add_attribute("written_down", init.applied),
         ReserveInitStep::Done {
             reserved,
             written_down,
             unlocked,
+            unlocked_written_off,
         } => event
             .add_attribute("status", "done")
             .add_attribute("native_reserved", *reserved)
             .add_attribute("pool_written_down", *written_down)
-            .add_attribute("unlocked", *unlocked),
+            .add_attribute("unlocked", *unlocked)
+            .add_attribute("unlocked_written_off", *unlocked_written_off),
     }
 }
 
@@ -1520,7 +1526,9 @@ const RESERVE_INIT_PAGE: usize = 100;
 /// meanwhile: `Reconcile` only advances this, and withdrawals are blocked.
 ///
 /// Native in the balance that nothing tracks (e.g. rewards withdrawn as a side effect and never
-/// recorded) counts as available to the pool.
+/// recorded) counts as available to the pool. If the total shortfall exceeds everything the pool
+/// holds, the remainder is written off `unlocked_coins` in the same snapshot so it cannot be
+/// charged to a later batch.
 pub(crate) fn advance_reserve_initialization(
     deps: DepsMut,
     env: &Env,
@@ -1530,6 +1538,7 @@ pub(crate) fn advance_reserve_initialization(
             reserved,
             written_down: Uint128::zero(),
             unlocked: Uint128::zero(),
+            unlocked_written_off: Uint128::zero(),
         });
     }
     let state = State::default();
@@ -1544,6 +1553,7 @@ pub(crate) fn advance_reserve_initialization(
         cumulative: Uint128::zero(),
         joined: vec![],
         unlocked: Uint128::zero(),
+        unlocked_written_off: Uint128::zero(),
     });
 
     // Up to `RESERVE_INIT_PAGE` batches per call across both passes, so a short history (or none)
@@ -1593,14 +1603,21 @@ pub(crate) fn advance_reserve_initialization(
                 init.joined.push(batch.id);
             }
             let denom = state.denom.load(deps.storage)?;
-            let unlocked = Coins(state.unlocked_coins.load(deps.storage)?).find(&denom).amount;
-            let available = deps
-                .querier
-                .query_balance(&env.contract.address, &denom)?
-                .amount
-                .saturating_sub(unlocked);
-            init.shortfall = init.owed.saturating_sub(available);
+            let mut unlocked_coins = state.unlocked_coins.load(deps.storage)?;
+            let unlocked = Coins(unlocked_coins.clone()).find(&denom).amount;
+            let balance = deps.querier.query_balance(&env.contract.address, &denom)?.amount;
+            init.shortfall = init.owed.saturating_sub(balance.saturating_sub(unlocked));
             init.unlocked = unlocked;
+            let pool_left = init.owed - init.shortfall;
+            init.unlocked_written_off = unlocked.saturating_sub(balance.saturating_sub(pool_left));
+            if !init.unlocked_written_off.is_zero() {
+                unlocked_coins.retain(|coin| coin.denom != denom);
+                let left = unlocked - init.unlocked_written_off;
+                if !left.is_zero() {
+                    unlocked_coins.push(Coin::new(left.u128(), &denom));
+                }
+                state.unlocked_coins.save(deps.storage, &unlocked_coins)?;
+            }
             init.applying = true;
             init.cursor = None;
             continue;
@@ -1634,6 +1651,7 @@ pub(crate) fn advance_reserve_initialization(
             reserved,
             written_down: init.applied,
             unlocked: init.unlocked,
+            unlocked_written_off: init.unlocked_written_off,
         });
     }
 }

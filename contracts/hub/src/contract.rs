@@ -372,13 +372,15 @@ pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Respo
 
     let reserve_initialization =
         execute::prepare_native_reserved_initialization(deps.branch(), &env)?;
-    let (native_reserved, legacy_written_down) = match &reserve_initialization {
+    let (native_reserved, legacy_written_down, unlocked_written_off) = match &reserve_initialization
+    {
         execute::ReserveInitStep::Done {
             reserved,
             written_down,
+            unlocked_written_off,
             ..
-        } => (reserved.to_string(), written_down.to_string()),
-        _ => ("pending".to_string(), "pending".to_string()),
+        } => (reserved.to_string(), written_down.to_string(), unlocked_written_off.to_string()),
+        _ => ("pending".to_string(), "pending".to_string(), "pending".to_string()),
     };
 
     let reserve_pending = native_reserved == "pending";
@@ -393,6 +395,7 @@ pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Respo
         .add_attribute("validator_registry_repairs", validator_registry_repairs.to_string())
         .add_attribute("native_reserved", native_reserved)
         .add_attribute("pool_written_down", legacy_written_down)
+        .add_attribute("unlocked_written_off", unlocked_written_off)
         .add_attribute(
             "next_step",
             if reserve_pending {
