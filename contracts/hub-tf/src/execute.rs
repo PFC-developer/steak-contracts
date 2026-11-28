@@ -15,7 +15,7 @@ use pfc_steak::{
 use crate::types::{Coins, Delegation, Redelegation};
 use crate::{
     contract::{
-        REDELEGATE_INACTIVE_DEFAULT_LIMIT, REDELEGATE_INACTIVE_MAX_LIMIT,
+        MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_DEFAULT_LIMIT, REDELEGATE_INACTIVE_MAX_LIMIT,
         REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH,
         REPLY_UNDELEGATE, SPECIAL_SEND_MESSAGE_TO_TRANSFER,
     },
@@ -1109,6 +1109,64 @@ fn burn_steak_msg(
     }
 }
 
+/// The staking module removes a matured unbonding entry at EndBlock. A timestamp grace is not
+/// enough after a chain halt: the first resumed block can be arbitrarily far past the completion
+/// time while the entry still exists until that block ends. Count a matured batch until it was
+/// observed in an earlier block, using the same observation map as `Reconcile`.
+///
+/// Deferral returns `Ok` so newly observed heights persist. The pending batch stays unchanged and
+/// can be retried in a later block; `queue_unbond` therefore keeps accepting requests meanwhile.
+fn defer_if_unbonding_entries_full(
+    storage: &mut dyn cosmwasm_std::Storage,
+    env: &Env,
+) -> StdResult<Option<Response>> {
+    let current_time = env.block.time.seconds();
+    let mut in_flight: Vec<u64> = vec![];
+    let mut newly_matured: Vec<u64> = vec![];
+    for item in previous_batches().idx.reconciled.prefix("false".to_string()).range(
+        storage,
+        None,
+        None,
+        Order::Ascending,
+    ) {
+        let (_, batch) = item?;
+        if current_time <= batch.est_unbond_end_time {
+            in_flight.push(batch.est_unbond_end_time);
+            continue;
+        }
+        match RECONCILE_OBSERVED_HEIGHTS.may_load(storage, batch.id)? {
+            Some(observed_height) if env.block.height > observed_height => {},
+            Some(_) => in_flight.push(batch.est_unbond_end_time),
+            None => {
+                in_flight.push(batch.est_unbond_end_time);
+                newly_matured.push(batch.id);
+            },
+        }
+    }
+    if in_flight.len() < MAX_UNBONDING_ENTRIES {
+        return Ok(None);
+    }
+    for id in newly_matured {
+        RECONCILE_OBSERVED_HEIGHTS.save(storage, id, &env.block.height)?;
+    }
+    in_flight.sort_unstable();
+    let next_check_time = in_flight[in_flight.len() - MAX_UNBONDING_ENTRIES].saturating_add(1);
+    Ok(Some(
+        Response::new()
+            .add_event(
+                Event::new("steakhub/submit_batch_deferred")
+                    .add_attribute("reason", "unbonding_entry_limit")
+                    .add_attribute("in_flight", in_flight.len().to_string())
+                    .add_attribute("next_check_time", next_check_time.to_string())
+                    .add_attribute(
+                        "next_check_height",
+                        env.block.height.saturating_add(1).to_string(),
+                    ),
+            )
+            .add_attribute("action", "steakhub/submit_batch"),
+    ))
+}
+
 pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
     let state = State::default();
     let denom = state.denom.load(deps.storage)?;
@@ -1125,8 +1183,26 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
             pending_batch.est_unbond_start_time
         )));
     }
+    // Nothing queued: roll the epoch forward instead of failing, so a keeper calling this every
+    // epoch keeps working and the first request after a quiet period still waits a full epoch
+    // for others to join its batch.
     if pending_batch.usteak_to_burn.is_zero() {
-        return Err(StdError::generic_err("cannot submit an empty unbond batch"));
+        let epoch_period = state.epoch_period.load(deps.storage)?;
+        let next_start = current_time + epoch_period;
+        state.pending_batch.save(deps.storage, &PendingBatch {
+            est_unbond_start_time: next_start,
+            ..pending_batch
+        })?;
+        return Ok(Response::new()
+            .add_event(
+                Event::new("steakhub/empty_batch_skipped")
+                    .add_attribute("id", pending_batch.id.to_string())
+                    .add_attribute("est_unbond_start_time", next_start.to_string()),
+            )
+            .add_attribute("action", "steakhub/submit_batch"));
+    }
+    if let Some(response) = defer_if_unbonding_entries_full(deps.storage, &env)? {
+        return Ok(response);
     }
     if usteak_supply.is_zero() || pending_batch.usteak_to_burn > usteak_supply {
         return Err(StdError::generic_err("unbond batch exceeds the derivative token supply"));
@@ -1786,6 +1862,30 @@ pub fn rebalance(deps: DepsMut, env: Env, sender: Addr, minimum: Uint128) -> Std
         .add_submessages(submsgs)
         .add_events(events)
         .add_attribute("action", "steakhub/rebalance"))
+}
+
+/// See `ExecuteMsg::BurnStraySteak`.
+pub fn burn_stray_steak(deps: DepsMut, env: Env, sender: Addr) -> StdResult<Response> {
+    let state = State::default();
+    state.assert_owner(deps.storage, &sender)?;
+    let steak_denom = state.steak_denom.load(deps.storage)?;
+    let held = deps.querier.query_balance(&env.contract.address, &steak_denom)?.amount;
+    // Tokens queued in the pending batch are burned when it is submitted; dead shares are held
+    // by the hub on purpose (see `compute_first_mint`). Neither is stray.
+    let queued = state.pending_batch.load(deps.storage)?.usteak_to_burn;
+    let dead = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
+    let stray = held.saturating_sub(queued).saturating_sub(dead);
+    if stray.is_zero() {
+        return Err(StdError::generic_err("no stray derivative tokens to burn"));
+    }
+    let minted = state.steak_minted.load(deps.storage)?;
+    state.steak_minted.save(deps.storage, &minted.checked_sub(stray)?)?;
+
+    let token_factory_type = state.token_factory_type.load(deps.storage)?;
+    Ok(Response::new()
+        .add_message(burn_steak_msg(&token_factory_type, &env.contract.address, steak_denom, stray))
+        .add_event(Event::new("steakhub/stray_steak_burned").add_attribute("amount", stray))
+        .add_attribute("action", "steakhub/burn_stray_steak"))
 }
 
 pub fn add_validator(deps: DepsMut, sender: Addr, validator: String) -> StdResult<Response> {

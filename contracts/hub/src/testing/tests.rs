@@ -20,9 +20,9 @@ use super::{
 };
 use crate::{
     contract::{
-        REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE,
-        REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE, execute, instantiate,
-        migrate, reply,
+        MAX_UNBONDING_ENTRIES, REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN,
+        REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH,
+        REPLY_UNDELEGATE, execute, instantiate, migrate, reply,
     },
     helpers::{parse_coin, parse_received_fund},
     math::{
@@ -963,6 +963,155 @@ fn queuing_unbond() {
 }
 
 #[test]
+fn submit_batch_defers_while_unbonding_entries_are_full() {
+    let mut deps = setup_test();
+    let state = State::default();
+    let now = 10_000_000u64;
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    state
+        .pending_batch
+        .save(deps.as_mut().storage, &PendingBatch {
+            id: 8,
+            usteak_to_burn: Uint128::new(100),
+            est_unbond_start_time: 0,
+        })
+        .unwrap();
+    // Seven earlier batches are still unbonding: the 8th undelegation per validator would be
+    // refused by the staking module and fail the whole batch.
+    for id in 1..=MAX_UNBONDING_ENTRIES as u64 {
+        let batch = Batch {
+            id,
+            reconciled: false,
+            total_shares: Uint128::new(10),
+            amount_unclaimed: Uint128::new(10),
+            est_unbond_end_time: now + id,
+        };
+        state.previous_batches.save(deps.as_mut().storage, id, &batch).unwrap();
+    }
+
+    let env = mock_env_at_timestamp(now);
+    // Batches that can no longer be unbonding do not count: an old reconciled one, and an
+    // unreconciled one observed past maturity in an earlier block.
+    for (id, reconciled) in [(100u64, true), (101u64, false)] {
+        let batch = Batch {
+            id,
+            reconciled,
+            total_shares: Uint128::new(10),
+            amount_unclaimed: Uint128::new(10),
+            est_unbond_end_time: now - 1,
+        };
+        state.previous_batches.save(deps.as_mut().storage, id, &batch).unwrap();
+    }
+    crate::state::RECONCILE_OBSERVED_HEIGHTS
+        .save(deps.as_mut().storage, 101, &(env.block.height - 1))
+        .unwrap();
+
+    let res =
+        execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), ExecuteMsg::SubmitBatch {})
+            .unwrap();
+    assert!(res.messages.is_empty());
+    let deferred =
+        res.events.iter().find(|event| event.ty == "steakhub/submit_batch_deferred").unwrap();
+    assert_eq!(deferred.attributes, vec![
+        cosmwasm_std::Attribute::new("reason", "unbonding_entry_limit"),
+        cosmwasm_std::Attribute::new("in_flight", MAX_UNBONDING_ENTRIES.to_string()),
+        cosmwasm_std::Attribute::new("next_check_time", (now + 2).to_string()),
+        cosmwasm_std::Attribute::new(
+            "next_check_height",
+            env.block.height.saturating_add(1).to_string(),
+        ),
+    ]);
+    assert_eq!(state.pending_batch.load(deps.as_ref().storage).unwrap().id, 8);
+
+    // After a long halt, the first resumed block can be far past every completion timestamp but
+    // the entries still exist until that block's EndBlock. It records the observation and defers.
+    let mut resumed = mock_env_at_timestamp(now + 100);
+    let first = execute(
+        deps.as_mut(),
+        resumed.clone(),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    assert!(first.messages.is_empty());
+    for id in 1..=MAX_UNBONDING_ENTRIES as u64 {
+        assert_eq!(
+            crate::state::RECONCILE_OBSERVED_HEIGHTS.load(deps.as_ref().storage, id).unwrap(),
+            resumed.block.height
+        );
+    }
+
+    // A second transaction in the same block must still defer. The next block is safe because
+    // every observed matured entry has had an EndBlock opportunity to be removed.
+    let same_block = execute(
+        deps.as_mut(),
+        resumed.clone(),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    assert!(same_block.messages.is_empty());
+
+    resumed.block.height += 1;
+    execute(deps.as_mut(), resumed, mock_info("worker", &[]), ExecuteMsg::SubmitBatch {}).unwrap();
+}
+
+#[test]
+fn burning_stray_steak() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state
+        .pending_batch
+        .save(deps.as_mut().storage, &PendingBatch {
+            id: 1,
+            usteak_to_burn: Uint128::new(100),
+            est_unbond_start_time: 0,
+        })
+        .unwrap();
+    DEAD_SHARES.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
+    // The hub holds 1150: 100 queued for unbonding, 1000 dead shares, 50 transferred to it
+    // directly.
+    deps.querier.set_cw20_balance("steak_token", MOCK_CONTRACT_ADDR, 1150);
+
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("jake", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap_err();
+    assert_eq!(err, StdError::generic_err("unauthorized: sender is not owner"));
+
+    let err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("larry", &[Coin::new(1, "uxyz")]),
+        ExecuteMsg::BurnStraySteak {},
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("BurnStraySteak does not accept funds"));
+
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap();
+    assert_eq!(res.messages, vec![SubMsg::new(CosmosMsg::Wasm(WasmMsg::Execute {
+        contract_addr: "steak_token".to_string(),
+        msg: to_json_binary(&Cw20ExecuteMsg::Burn {
+            amount: Uint128::new(50),
+        })
+        .unwrap(),
+        funds: vec![],
+    }))]);
+    // Queued tokens and dead shares alone are never stray.
+    deps.querier.set_cw20_balance("steak_token", MOCK_CONTRACT_ADDR, 1100);
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::BurnStraySteak {})
+            .unwrap_err();
+    assert_eq!(err, StdError::generic_err("no stray derivative tokens to burn"));
+}
+
+#[test]
 fn submitting_batch() {
     let mut deps = setup_test();
     let state = State::default();
@@ -1096,18 +1245,62 @@ fn submitting_batch() {
 }
 
 #[test]
-fn submitting_empty_batch_is_rejected() {
+fn submitting_empty_batch_rolls_the_epoch_forward() {
     let mut deps = setup_test();
+    let state = State::default();
 
+    // Before the epoch ends it is still refused, as for any batch.
     let err = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(269_199),
+        mock_info("worker", &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        StdError::generic_err("batch can only be submitted for unbonding after 269200")
+    );
+
+    // The newly successful empty-batch path must not accept and strand unrelated native funds.
+    let err = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(269_200),
+        mock_info("worker", &[Coin {
+            denom: "uxyz".to_string(),
+            amount: Uint128::new(1),
+        }]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("SubmitBatch does not accept funds"));
+    assert_eq!(state.pending_batch.load(deps.as_ref().storage).unwrap(), PendingBatch {
+        id: 1,
+        usteak_to_burn: Uint128::zero(),
+        est_unbond_start_time: 269_200,
+    });
+
+    let res = execute(
         deps.as_mut(),
         mock_env_at_timestamp(269_201),
         mock_info("worker", &[]),
         ExecuteMsg::SubmitBatch {},
     )
-    .unwrap_err();
+    .unwrap();
+    assert!(res.messages.is_empty());
+    let skipped = res.events.iter().find(|e| e.ty == "steakhub/empty_batch_skipped").unwrap();
+    assert_eq!(skipped.attributes, vec![
+        cosmwasm_std::Attribute::new("id", "1"),
+        cosmwasm_std::Attribute::new("est_unbond_start_time", (269_201 + 259_200).to_string()),
+    ]);
 
-    assert_eq!(err, StdError::generic_err("cannot submit an empty unbond batch"));
+    // Same batch id, nothing burned, next submission one epoch (259200s) from now.
+    let pending = state.pending_batch.load(deps.as_ref().storage).unwrap();
+    assert_eq!(pending, PendingBatch {
+        id: 1,
+        usteak_to_burn: Uint128::zero(),
+        est_unbond_start_time: 269_201 + 259_200,
+    });
 }
 
 #[test]
