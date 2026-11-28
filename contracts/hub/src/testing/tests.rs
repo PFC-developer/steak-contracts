@@ -1113,6 +1113,24 @@ fn submitting_empty_batch_rolls_the_epoch_forward() {
         StdError::generic_err("batch can only be submitted for unbonding after 269200")
     );
 
+    // The newly successful empty-batch path must not accept and strand unrelated native funds.
+    let err = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(269_200),
+        mock_info("worker", &[Coin {
+            denom: "uxyz".to_string(),
+            amount: Uint128::new(1),
+        }]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("SubmitBatch does not accept funds"));
+    assert_eq!(state.pending_batch.load(deps.as_ref().storage).unwrap(), PendingBatch {
+        id: 1,
+        usteak_to_burn: Uint128::zero(),
+        est_unbond_start_time: 269_200,
+    });
+
     let res = execute(
         deps.as_mut(),
         mock_env_at_timestamp(269_201),

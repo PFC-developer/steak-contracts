@@ -119,7 +119,12 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             minimum,
         } => execute::rebalance(deps, env, info.sender, minimum),
         ExecuteMsg::Reconcile {} => execute::reconcile(deps, env),
-        ExecuteMsg::SubmitBatch {} => execute::submit_batch(deps, env),
+        ExecuteMsg::SubmitBatch {} => {
+            if !info.funds.is_empty() {
+                return Err(StdError::generic_err("SubmitBatch does not accept funds"));
+            }
+            execute::submit_batch(deps, env)
+        },
         ExecuteMsg::TransferFeeAccount {
             fee_account_type,
             new_fee_account,
