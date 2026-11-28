@@ -1,8 +1,6 @@
 # changelog
 
 ## 3.0.22
-* `SubmitBatch` is refused (with a retry time) while 7 earlier batches are still unbonding, instead of failing the whole batch on the staking module's per-validator unbonding-entry limit; `queue_unbond` keeps queueing meanwhile
-* new owner-only `BurnStraySteak {}`: burns derivative tokens the hub holds beyond those queued for unbonding and its dead shares (tokens sent to it directly, otherwise unredeemable)
 * `pfc-steak` 3.0.22: new `ExecuteMsg::ReinvestIdle`, `QueryMsg::IdleFunds` and `IdleFundsResponse`; `ReinvestIdle` refuses attached funds; the reinvest delegation registers the rewards it withdraws like every other staking message
 * reinvest bonds recorded rewards past batches that are not due yet (only due batches are set aside), so in-flight batches from before the upgrade no longer stop compounding; idle stays conservative and treats a batch as possibly paid unless its chain-reported end is still ahead; a hub whose supply is only dead shares with nothing tracked behind them burns them on the next bond and starts over as an empty hub; a `coin_received` amount with an unparsable coin still records the coins it can parse
 * idle and reinvest treat an unreconciled batch as not yet paid only when its unbonding end came from the chain (`CHAIN_REPORTED_END`) and is still ahead; a batch whose end is only the configured estimate counts as owed until reconciled, so its early-arriving funds are never swept; bond pricing counts recorded rewards up to the balance whatever batches are owed; `ReinvestIfNeeded` also skips (keeping rewards recorded) when no active validator is bonded
@@ -20,6 +18,8 @@
 * the reward reinvest that follows `RedelegateInactive` honours its `exclude` list, so an excluded validator that refuses new stake can no longer revert every re-run (`CallbackMsg::HarvestAfterRedelegation` / `ReinvestIfNeeded` gain a defaulted `exclude` field)
 * add owner-only `RedelegateInactive { limit, exclude }` to both hubs: moves stake off validators outside the active set (paused, or removed without redelegation) onto the active validators the chain currently has bonded. Each redelegation is an isolated submessage, so ones the staking module refuses (transitive redelegation, max entries) are skipped and reported, and the call can be re-run once they mature; `exclude` keeps known-blocked validators from using up `limit` (default 25, max 50). Rewards withdrawn by the redelegations are harvested and reinvested atomically through the new `CallbackMsg::HarvestAfterRedelegation` / `ReinvestIfNeeded`; a reward-finalization failure reverts the transaction so no reward balance can be stranded, and reinvestment targets only active validators currently bonded on chain
 * `pfc-steak` 3.0.21: new `ExecuteMsg::RedelegateInactive` and `CallbackMsg` variants
+* `SubmitBatch` is refused (with a retry time) while 7 earlier batches are still unbonding, instead of failing the whole batch on the staking module's per-validator unbonding-entry limit; `queue_unbond` keeps queueing meanwhile
+* new owner-only `BurnStraySteak {}`: burns derivative tokens the hub holds beyond those queued for unbonding and its dead shares (tokens sent to it directly, otherwise unredeemable)
 
 ## 3.0.21
 * account for every on-chain delegation exactly once when reporting state and submitting batches
