@@ -117,7 +117,9 @@ pub enum ExecuteMsg {
     AcceptOwnership {},
     /// Claim staking rewards, swap all for Luna, and restake
     Harvest {},
-    /// Use redelegations to balance the amounts of Luna delegated to validators
+    /// Owner only. Use redelegations to even out stake across the active validators the chain has
+    /// bonded, draining paused, removed and unbonded validators. Each move is an isolated
+    /// submessage (refusals are reported as `steakhub/redelegation_skipped`); at most 50 per call.
     Rebalance {
         minimum: Uint128,
     },
@@ -125,6 +127,14 @@ pub enum ExecuteMsg {
     Redelegate {
         validator_from: String,
         validator_to: String,
+    },
+    /// Owner only. Delegate native that sits in the contract unaccounted for (see
+    /// `QueryMsg::IdleFunds`). Proportional dead shares are locked in the hub at the same time, so
+    /// the sweep does not move the exchange rate: the swept value does not go to current holders
+    /// (nor back to a written-down batch); it is staked and locked. `amount` defaults to all of it
+    /// and may not exceed it. No fee is taken. Attached funds are refused.
+    ReinvestIdle {
+        amount: Option<Uint128>,
     },
     /// Owner only. Redelegate all stake held on validators that are not in the active set (paused,
     /// or removed without redelegation) onto the active validators the chain currently has bonded,

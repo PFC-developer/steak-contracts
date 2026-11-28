@@ -7,7 +7,7 @@ use cosmwasm_std::{
 use cw_storage_plus::Bound;
 use pfc_steak::{
     DecimalCheckedOps,
-    hub::{Batch, CallbackMsg, FeeType, PendingBatch, UnbondRequest},
+    hub::{Batch, CallbackMsg, FeeType, IdleFundsResponse, PendingBatch, UnbondRequest},
     hub_tf::{ExecuteMsg, InstantiateMsg, TokenFactoryType},
 };
 
@@ -17,22 +17,24 @@ use crate::{
     contract::{
         REDELEGATE_INACTIVE_DEFAULT_LIMIT, REDELEGATE_INACTIVE_MAX_LIMIT,
         REPLY_REDELEGATE_INACTIVE_BASE, REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH,
-        SPECIAL_SEND_MESSAGE_TO_TRANSFER,
+        REPLY_UNDELEGATE, SPECIAL_SEND_MESSAGE_TO_TRANSFER,
     },
     helpers::{
-        get_denom_balance, parse_received_fund, query_all_delegations, query_delegation,
-        query_delegations,
+        get_denom_balance, latest_unbond_completion, parse_received_fund, query_all_delegations,
+        query_delegation, query_delegations,
     },
     injective, kujira,
     math::{
-        compute_mint_amount, compute_redelegations_for_inactive,
-        compute_redelegations_for_rebalancing, compute_redelegations_for_removal,
-        compute_unbond_amount, compute_undelegations, cumulative_share, reconcile_batches,
+        compute_first_mint, compute_idle_sweep_shares, compute_mint_amount,
+        compute_redelegations_for_inactive, compute_redelegations_for_rebalancing,
+        compute_redelegations_for_removal, compute_unbond_amount, compute_undelegations,
+        cumulative_share, reconcile_batches, total_delegated,
     },
     osmosis,
     state::{
-        NATIVE_RESERVED, RECONCILE_OBSERVED_HEIGHTS, RESERVE_INIT, ReserveInit, State, VALIDATORS,
-        VALIDATORS_ACTIVE, previous_batches, unbond_requests,
+        CHAIN_REPORTED_END, DEAD_SHARES, NATIVE_RESERVED, RECONCILE_OBSERVED_HEIGHTS, RESERVE_INIT,
+        ReserveInit, SUBMITTED_BATCH, State, VALIDATORS, VALIDATORS_ACTIVE, previous_batches,
+        unbond_requests,
     },
     token_factory,
 };
@@ -125,6 +127,79 @@ pub fn instantiate(deps: DepsMut, env: Env, msg: InstantiateMsg) -> StdResult<Re
     Ok(Response::new().add_message(c))
 }
 
+fn active_validator_list(storage: &dyn cosmwasm_std::Storage) -> StdResult<Vec<String>> {
+    VALIDATORS_ACTIVE.items(storage, None, None, Order::Ascending).collect()
+}
+
+fn record_nomint_as_unlocked(
+    storage: &mut dyn cosmwasm_std::Storage,
+    receiver: Addr,
+    denom: &str,
+    amount: Uint128,
+) -> StdResult<Response> {
+    State::default().unlocked_coins.update(storage, |coins| -> StdResult<_> {
+        let mut coins = Coins(coins);
+        coins.add(&Coin::new(amount.u128(), denom))?;
+        Ok(coins.0)
+    })?;
+    Ok(Response::new()
+        .add_event(
+            Event::new("steakhub/bonded-nomint-recorded")
+                .add_attribute("from", receiver)
+                .add_attribute("denom", denom)
+                .add_attribute("amount", amount),
+        )
+        .add_attribute("action", "steakhub/bond-nomint"))
+}
+
+fn mint_steak_msg(
+    token_factory_type: &TokenFactoryType,
+    contract: &Addr,
+    denom: &str,
+    amount: Uint128,
+) -> CosmosMsg {
+    match token_factory_type {
+        TokenFactoryType::CosmWasm => <token_factory::denom::MsgMint as Into<CosmosMsg>>::into(
+            token_factory::denom::MsgMint {
+                sender: contract.to_string(),
+                amount: Some(token_factory::denom::Coin {
+                    denom: denom.to_string(),
+                    amount: amount.to_string(),
+                }),
+            },
+        ),
+        TokenFactoryType::Kujira => {
+            <kujira::denom::MsgMint as Into<CosmosMsg>>::into(kujira::denom::MsgMint {
+                sender: contract.to_string(),
+                recipient: contract.to_string(),
+                amount: Some(kujira::denom::Coin {
+                    denom: denom.to_string(),
+                    amount: amount.to_string(),
+                }),
+            })
+        },
+        TokenFactoryType::Injective => {
+            <injective::denom::MsgMint as Into<CosmosMsg>>::into(injective::denom::MsgMint {
+                sender: contract.to_string(),
+                amount: Some(injective::denom::Coin {
+                    denom: denom.to_string(),
+                    amount: amount.to_string(),
+                }),
+            })
+        },
+        TokenFactoryType::Osmosis => {
+            <osmosis::denom::MsgMint as Into<CosmosMsg>>::into(osmosis::denom::MsgMint {
+                sender: contract.to_string(),
+                amount: Some(osmosis::denom::Coin {
+                    denom: denom.to_string(),
+                    amount: amount.to_string(),
+                }),
+                mint_to_address: contract.to_string(),
+            })
+        },
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Bonding and harvesting logics
 //--------------------------------------------------------------------------------------------------
@@ -133,8 +208,8 @@ pub fn instantiate(deps: DepsMut, env: Env, msg: InstantiateMsg) -> StdResult<Re
 ///
 /// To save gas for users, now we simply delegate all deposited Luna to the validator with the
 /// smallest amount of delegation. If delegations become severely unbalance as a result of this
-/// (e.g. when a single user makes a very big deposit), anyone can invoke `ExecuteMsg::Rebalance`
-/// to balance the delegations.
+/// (e.g. when a single user makes a very big deposit), the owner can invoke
+/// `ExecuteMsg::Rebalance` to balance the delegations.
 pub fn bond(
     deps: DepsMut,
     env: Env,
@@ -154,6 +229,9 @@ pub fn bond(
         validators.push(v?);
     }
     if validators.is_empty() {
+        if !mint_steak {
+            return record_nomint_as_unlocked(deps.storage, receiver, &denom, amount_to_bond);
+        }
         return Err(StdError::generic_err("cannot bond without an active validator"));
     }
 
@@ -162,9 +240,21 @@ pub fn bond(
     // The code for linear search is a bit uglier than using `sort_by` but cheaper: O(n) vs O(n *
     // log(n))
     let delegations_all = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let validators = match bonded_targets(&deps.querier, validators, &[]) {
+        Ok(validators) => validators,
+        // `ReturnDenom` (the dust collector handing back swapped dust) mints nothing; with no
+        // bonded validator to stake it on, record it as rewards for the next harvest instead of
+        // reverting the dust return.
+        Err(_) if !mint_steak => {
+            return record_nomint_as_unlocked(deps.storage, receiver, &denom, amount_to_bond);
+        },
+        Err(err) => return Err(err),
+    };
     let delegations = query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
 
-    if !steak_minted.is_zero() && delegations_all.iter().all(|d| d.amount == 0) {
+    // Dead shares (see `compute_first_mint`) are nobody's; only other supply needs backing.
+    let dead_now = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
+    if steak_minted > dead_now && delegations_all.iter().all(|d| d.amount == 0) {
         return Err(StdError::generic_err(
             "cannot bond while derivative supply exists without delegated backing",
         ));
@@ -187,60 +277,51 @@ pub fn bond(
         msg: new_delegation.to_cosmos_msg(),
         id: REPLY_REGISTER_RECEIVED_COINS,
         gas_limit: None,
-        reply_on: ReplyOn::Never,
+        reply_on: ReplyOn::Success,
     };
 
     if mint_steak {
         // Query the current supply of Steak and compute the amount to mint
         //   let usteak_supply = steak_minted;
-        let usteak_to_mint = compute_mint_amount(steak_minted, amount_to_bond, &delegations_all)?;
-        state.steak_minted.save(deps.storage, &(steak_minted + usteak_to_mint))?;
-        // TODO deal with multiple token returns
-        state.prev_denom.save(
-            deps.storage,
-            &get_denom_balance(&deps.querier, env.contract.address.clone(), denom.clone())?,
-        )?;
-
-        let mint_msg = match token_factory_type {
-            TokenFactoryType::CosmWasm => <token_factory::denom::MsgMint as Into<CosmosMsg>>::into(
-                token_factory::denom::MsgMint {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(token_factory::denom::Coin {
-                        denom: steak_denom.clone(),
-                        amount: usteak_to_mint.to_string(),
-                    }),
-                },
-            ),
-            TokenFactoryType::Kujira => {
-                <kujira::denom::MsgMint as Into<CosmosMsg>>::into(kujira::denom::MsgMint {
-                    sender: env.contract.address.to_string(),
-                    recipient: env.contract.address.to_string(),
-                    amount: Some(kujira::denom::Coin {
-                        denom: steak_denom.clone(),
-                        amount: usteak_to_mint.to_string(),
-                    }),
-                })
-            },
-            TokenFactoryType::Injective => {
-                <injective::denom::MsgMint as Into<CosmosMsg>>::into(injective::denom::MsgMint {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(injective::denom::Coin {
-                        denom: steak_denom.clone(),
-                        amount: usteak_to_mint.to_string(),
-                    }),
-                })
-            },
-            TokenFactoryType::Osmosis => {
-                <osmosis::denom::MsgMint as Into<CosmosMsg>>::into(osmosis::denom::MsgMint {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(osmosis::denom::Coin {
-                        denom: steak_denom.clone(),
-                        amount: usteak_to_mint.to_string(),
-                    }),
-                    mint_to_address: env.contract.address.to_string(),
-                })
-            },
+        let pending =
+            pending_rewards_net(deps.as_ref(), &env, &delegations_all, &denom, amount_to_bond)?;
+        // Only dead shares left and nothing tracked behind them (e.g. their stake was slashed
+        // away): they are worthless, so burn them and bond into an empty hub.
+        let tracked = Uint128::new(total_delegated(&delegations_all)?).checked_add(pending)?;
+        let burn_dead = !dead_now.is_zero() && steak_minted <= dead_now && tracked.is_zero();
+        let steak_minted = if burn_dead {
+            DEAD_SHARES.save(deps.storage, &Uint128::zero())?;
+            steak_minted.checked_sub(dead_now)?
+        } else {
+            steak_minted
         };
+        let (usteak_to_mint, dead_shares) = if steak_minted.is_zero() {
+            // Untracked idle is deliberately absent here. It is excluded from public bond
+            // pricing and receives its own proportional dead shares if and when the owner
+            // delegates it. Counting it now as well would lock the same idle twice and dilute
+            // this first bonder.
+            compute_first_mint(amount_to_bond, tracked)?
+        } else {
+            (
+                compute_mint_amount(steak_minted, amount_to_bond, &delegations_all, pending)?,
+                Uint128::zero(),
+            )
+        };
+        let minted_total = usteak_to_mint.checked_add(dead_shares)?;
+        if usteak_to_mint.is_zero() {
+            return Err(StdError::generic_err(
+                "bond amount is too small to mint derivative tokens",
+            ));
+        }
+        state.steak_minted.save(deps.storage, &steak_minted.checked_add(minted_total)?)?;
+        if !dead_shares.is_zero() {
+            let dead = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
+            DEAD_SHARES.save(deps.storage, &dead.checked_add(dead_shares)?)?;
+        }
+        // TODO deal with multiple token returns
+
+        let mint_msg =
+            mint_steak_msg(&token_factory_type, &env.contract.address, &steak_denom, minted_total);
 
         let contract_info = deps.querier.query_wasm_contract_info(receiver.to_string());
 
@@ -292,11 +373,23 @@ pub fn bond(
             .add_attribute("steak_receiver", receiver)
             .add_attribute("denom_bonded", denom)
             .add_attribute("denom_amount", amount_to_bond)
-            .add_attribute("usteak_minted", usteak_to_mint);
+            .add_attribute("usteak_minted", usteak_to_mint)
+            .add_attribute("dead_shares", dead_shares);
+
+        let mut steak_msgs = vec![];
+        if burn_dead {
+            steak_msgs.push(burn_steak_msg(
+                &token_factory_type,
+                &env.contract.address,
+                state.steak_denom.load(deps.storage)?,
+                dead_now,
+            ));
+        }
+        steak_msgs.extend([mint_msg, send_transfer_msg]);
 
         Ok(Response::new()
             .add_submessage(delegate_submsg)
-            .add_messages(vec![mint_msg, send_transfer_msg])
+            .add_messages(steak_msgs)
             //   .add_message(send_msg)
             .add_event(event)
             .add_attribute("action", "steakhub/bond"))
@@ -316,13 +409,6 @@ pub fn bond(
 }
 
 pub fn harvest(deps: DepsMut, env: Env) -> StdResult<Response> {
-    let state = State::default();
-    let denom = state.denom.load(deps.storage)?;
-    state.prev_denom.save(
-        deps.storage,
-        &get_denom_balance(&deps.querier, env.contract.address.clone(), denom)?,
-    )?;
-
     let withdraw_submsgs = deps
         .querier
         .query_all_delegations(&env.contract.address)?
@@ -333,11 +419,16 @@ pub fn harvest(deps: DepsMut, env: Env) -> StdResult<Response> {
                 validator: d.validator,
             }),
             gas_limit: None,
-            reply_on: ReplyOn::Never,
+            reply_on: ReplyOn::Success,
         })
         .collect::<Vec<_>>();
 
-    let callback_msg = CallbackMsg::Reinvest {}.into_cosmos_msg(&env.contract.address)?;
+    // Skip, rather than revert the harvest, when nothing can be bonded (no rewards, or the
+    // reserve initialisation is pending, or matured batches are owed the balance).
+    let callback_msg = CallbackMsg::ReinvestIfNeeded {
+        exclude: vec![],
+    }
+    .into_cosmos_msg(&env.contract.address)?;
 
     Ok(Response::new()
         .add_submessages(withdraw_submsgs)
@@ -345,10 +436,10 @@ pub fn harvest(deps: DepsMut, env: Env) -> StdResult<Response> {
         .add_attribute("action", "steakhub/harvest"))
 }
 
-/// Complete reward processing after inactive-validator redelegations. The caller captured
-/// `prev_denom` before those redelegations; preserve that baseline, withdraw rewards from every
-/// remaining delegation, then reinvest the complete balance delta. Withdrawing first also prevents
-/// the final delegation from surfacing an active validator's older rewards after reinvestment.
+/// Complete reward processing after inactive-validator redelegations: withdraw rewards from every
+/// remaining delegation (registered in `unlocked_coins` like the redelegations' own automatic
+/// withdrawals), then reinvest everything registered. Withdrawing first also keeps the final
+/// delegation from surfacing an active validator's older rewards after reinvestment.
 pub fn harvest_after_redelegation(
     deps: DepsMut,
     env: Env,
@@ -364,7 +455,7 @@ pub fn harvest_after_redelegation(
                 validator: d.validator,
             }),
             gas_limit: None,
-            reply_on: ReplyOn::Never,
+            reply_on: ReplyOn::Success,
         })
         .collect::<Vec<_>>();
 
@@ -380,13 +471,21 @@ pub fn harvest_after_redelegation(
 }
 
 pub fn reinvest_if_needed(deps: DepsMut, env: Env, exclude: Vec<String>) -> StdResult<Response> {
-    let state = State::default();
-    let denom = state.denom.load(deps.storage)?;
-    let prev_coin = state.prev_denom.load(deps.storage)?;
-    let current_coin = get_denom_balance(&deps.querier, env.contract.address.clone(), denom)?;
-
-    if current_coin <= prev_coin {
+    let denom = State::default().denom.load(deps.storage)?;
+    // Same cap as `reinvest`: recorded rewards may exist that cannot be bonded yet (matured
+    // batches are owed the balance). Skip instead of failing, which would revert the
+    // redelegations this follows.
+    let (_, amount) = reinvestable(deps.as_ref(), &env, &denom, Uint128::zero())?;
+    if amount.is_zero() {
         return Ok(Response::new().add_attribute("action", "steakhub/reinvest_not_needed"));
+    }
+    // Likewise when every active validator is jailed or unbonded: keep the rewards recorded for a
+    // later harvest rather than revert this one.
+    let fee = State::default().fee_rate.load(deps.storage)?;
+    if fee < Decimal::one() && bonded_active_targets(deps.as_ref(), &exclude).is_err() {
+        return Ok(Response::new()
+            .add_attribute("action", "steakhub/reinvest_not_needed")
+            .add_attribute("reason", "no bonded active validator"));
     }
 
     reinvest_excluding(deps, env, &exclude)
@@ -411,48 +510,14 @@ fn reinvest_excluding(deps: DepsMut, env: Env, exclude: &[String]) -> StdResult<
     let denom = state.denom.load(deps.storage)?;
     let fee = state.fee_rate.load(deps.storage)?;
 
-    let mut validators_active: Vec<String> = Default::default();
-    for v in VALIDATORS_ACTIVE.items(deps.storage, None, None, Order::Ascending) {
-        validators_active.push(v?);
-    }
-    let bonded: Vec<String> =
-        deps.querier.query_all_validators()?.into_iter().map(|v| v.address).collect();
-    let validators: Vec<String> = validators_active
-        .into_iter()
-        .filter(|v| bonded.contains(v) && !exclude.contains(v))
-        .collect();
-    if validators.is_empty() {
-        return Err(StdError::generic_err("cannot reinvest without a bonded active validator"));
-    }
-    let prev_coin = state.prev_denom.load(deps.storage)?;
-    let current_coin =
-        get_denom_balance(&deps.querier, env.contract.address.clone(), denom.clone())?;
-
-    if current_coin <= prev_coin {
-        return Err(StdError::generic_err("no rewards"));
-    }
-    let amount_to_bond = current_coin.saturating_sub(prev_coin);
+    // Every staking message registers the rewards it withdraws (harvest's withdrawals, and the
+    // automatic withdrawals of delegate / undelegate / redelegate) in `unlocked_coins`; bond all of
+    // them. Never bond funds that matured unbonding batches are owed.
     let mut unlocked_coins = state.unlocked_coins.load(deps.storage)?;
-
-    /*
-
-        if unlocked_coins.is_empty() {
-            return Err(StdError::generic_err("no rewards"));
-        }
-        let amount_to_bond = unlocked_coins
-            .iter()
-            .find(|coin| coin.denom == denom)
-            .ok_or_else(|| StdError::generic_err("no native amount available to be bonded"))?
-            .amount;
-    */
-    let delegations = query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
-    let mut validator = &delegations[0].validator;
-    let mut amount = delegations[0].amount;
-    for d in &delegations[1..] {
-        if d.amount < amount {
-            validator = &d.validator;
-            amount = d.amount;
-        }
+    let (unlocked_native, amount_to_bond) =
+        reinvestable(deps.as_ref(), &env, &denom, Uint128::zero())?;
+    if amount_to_bond.is_zero() {
+        return Err(StdError::generic_err("no rewards"));
     }
     let fee_amount = if fee.is_zero() {
         Uint128::zero()
@@ -461,9 +526,30 @@ fn reinvest_excluding(deps: DepsMut, env: Env, exclude: &[String]) -> StdResult<
     };
     let amount_to_bond_minus_fees = amount_to_bond.saturating_sub(fee_amount);
 
-    let new_delegation = Delegation::new(validator, amount_to_bond_minus_fees.u128(), &denom);
+    // A 100% fee is valid configuration. In that case there is nothing to delegate, and emitting
+    // a zero-amount staking message would make the chain reject and roll back the whole harvest.
+    let new_delegation = if amount_to_bond_minus_fees.is_zero() {
+        None
+    } else {
+        let validators = bonded_active_targets(deps.as_ref(), exclude)?;
+        let delegations =
+            query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
+        let mut validator = &delegations[0].validator;
+        let mut amount = delegations[0].amount;
+        for d in &delegations[1..] {
+            if d.amount < amount {
+                validator = &d.validator;
+                amount = d.amount;
+            }
+        }
+        Some(Delegation::new(validator, amount_to_bond_minus_fees.u128(), &denom))
+    };
 
     unlocked_coins.retain(|coin| coin.denom != denom);
+    let native_left = unlocked_native - amount_to_bond;
+    if !native_left.is_zero() {
+        unlocked_coins.push(Coin::new(native_left.u128(), &denom));
+    }
     state.unlocked_coins.save(deps.storage, &unlocked_coins)?;
 
     let event = Event::new("steakhub/harvested")
@@ -473,7 +559,19 @@ fn reinvest_excluding(deps: DepsMut, env: Env, exclude: &[String]) -> StdResult<
         .add_attribute("fees_deducted", fee_amount)
         .add_attribute("denom_bonded", amount_to_bond_minus_fees);
 
-    if fee_amount > Uint128::zero() {
+    let mut response =
+        Response::new().add_event(event).add_attribute("action", "steakhub/reinvest");
+
+    if let Some(new_delegation) = new_delegation {
+        // Delegating withdraws the target's pending rewards; register them like every other
+        // staking message does.
+        response = response.add_submessage(SubMsg::reply_on_success(
+            new_delegation.to_cosmos_msg(),
+            REPLY_REGISTER_RECEIVED_COINS,
+        ));
+    }
+
+    if !fee_amount.is_zero() {
         let fee_account = state.fee_account.load(deps.storage)?;
         let fee_type = state.fee_account_type.load(deps.storage)?;
 
@@ -490,17 +588,283 @@ fn reinvest_excluding(deps: DepsMut, env: Env, exclude: &[String]) -> StdResult<
                 vec![msg.into_cosmos_msg(fee_account, vec![Coin::new(fee_amount.into(), &denom)])?]
             },
         };
-        Ok(Response::new()
-            .add_message(new_delegation.to_cosmos_msg())
-            .add_messages(send_msgs)
-            .add_event(event)
-            .add_attribute("action", "steakhub/reinvest"))
-    } else {
-        Ok(Response::new()
-            .add_message(new_delegation.to_cosmos_msg())
-            .add_event(event)
-            .add_attribute("action", "steakhub/reinvest"))
+        response = response.add_messages(send_msgs);
     }
+
+    Ok(response)
+}
+
+/// The validators new stake should go to: the active set, narrowed to those the chain currently
+/// has bonded (`StakingQuery::AllValidators` returns only the bonded set). Stake on a jailed or
+/// unbonded validator earns nothing, and the smallest delegation, which bonds and reinvests
+/// target, is often exactly such a slashed validator. Refuse to move stake when none is bonded:
+/// falling back would silently send funds to validators that earn no rewards.
+pub(crate) fn bonded_targets(
+    querier: &cosmwasm_std::QuerierWrapper,
+    active: Vec<String>,
+    exclude: &[String],
+) -> StdResult<Vec<String>> {
+    let bonded: std::collections::HashSet<String> =
+        querier.query_all_validators()?.into_iter().map(|v| v.address).collect();
+    let targets: Vec<String> =
+        active.into_iter().filter(|v| bonded.contains(v) && !exclude.contains(v)).collect();
+    if targets.is_empty() {
+        return Err(StdError::generic_err("cannot send stake without a bonded active validator"));
+    }
+    Ok(targets)
+}
+
+/// Dispatch redelegations as isolated submessages (reply ids from `REPLY_REDELEGATE_INACTIVE_BASE`)
+/// so one the staking module refuses is skipped and reported instead of reverting the rest.
+fn isolated_redelegations(redelegations: &[Redelegation]) -> (Vec<SubMsg>, Vec<Event>) {
+    redelegations
+        .iter()
+        .enumerate()
+        .map(|(index, rd)| {
+            (
+                SubMsg {
+                    id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
+                    msg: rd.to_cosmos_msg(),
+                    gas_limit: None,
+                    reply_on: REDELEGATE_INACTIVE_REPLY_ON,
+                },
+                Event::new("steakhub/redelegation_planned")
+                    .add_attribute("index", index.to_string())
+                    .add_attribute("validator_from", &rd.src)
+                    .add_attribute("validator_to", &rd.dst)
+                    .add_attribute("amount", rd.amount.to_string()),
+            )
+        })
+        .unzip()
+}
+
+/// What the backing that bonds are priced against holds beyond delegated stake: the holders'
+/// after-fee share of rewards not yet restaked (recorded ones, as far as the balance backs them,
+/// plus those still accruing on each delegation). Only what the contract tracks counts: untracked
+/// native (see `idle_native`) is left out, since anyone could raise it with a plain transfer to
+/// inflate the price bonders pay. `deposit` is the native that arrived with the current message.
+pub(crate) fn pending_rewards_net(
+    deps: cosmwasm_std::Deps,
+    env: &Env,
+    delegations: &[Delegation],
+    denom: &str,
+    deposit: Uint128,
+) -> StdResult<Uint128> {
+    let fee = State::default().fee_rate.load(deps.storage)?;
+    // Recorded rewards are in the balance and belong to existing holders, whatever batches are
+    // owed at the moment (e.g. a matured batch whose payout lands at the end of this block): count
+    // them up to what the balance holds. Only the actual reinvest needs the conservative cap.
+    let unlocked = Coins(State::default().unlocked_coins.load(deps.storage)?).find(denom).amount;
+    let mut gross = unlocked.min(
+        get_denom_balance(&deps.querier, env.contract.address.clone(), denom.into())?
+            .saturating_sub(deposit),
+    );
+    for d in delegations {
+        if let Some(full) = deps.querier.query_delegation(&env.contract.address, &d.validator)? {
+            gross += full
+                .accumulated_rewards
+                .iter()
+                .filter(|c| c.denom == denom)
+                .map(|c| c.amount)
+                .sum::<Uint128>();
+        }
+    }
+    let fee_amount = if fee.is_zero() {
+        Uint128::zero()
+    } else {
+        fee.checked_mul_uint(gross)?
+    };
+    Ok(gross.saturating_sub(fee_amount))
+}
+
+/// Which unbonding batches count as owed out of the current balance.
+#[derive(Clone, Copy)]
+pub(crate) enum Owed {
+    /// Batches whose payout is due by `now` (reconciled, or unreconciled with their end at or
+    /// before `now`). Used to cap bonding recorded rewards: those are tracked and really in the
+    /// balance, so only funds a due batch needs must be left alone.
+    DueBy(u64),
+    /// Every batch whose funds could already be in the balance: all unreconciled batches except
+    /// one whose end was reported by the chain (`CHAIN_REPORTED_END`) and is still after `now`. A
+    /// batch whose end is only the configured estimate may have been paid early. Used before
+    /// treating any untracked balance as idle.
+    PossiblyPaid(u64),
+}
+
+/// Native that unbonding batches are owed out of the balance (see `Owed`). Reconciled batches
+/// come from the running `NATIVE_RESERVED` total; unreconciled ones (few: only those still
+/// unbonding or awaiting `Reconcile`) are summed. Returns `None` while the one-time reserve
+/// initialisation is pending, when what is owed is not known yet.
+pub(crate) fn native_owed_to_batches(
+    storage: &dyn cosmwasm_std::Storage,
+    mode: Owed,
+) -> StdResult<Option<Uint128>> {
+    let reserved = match NATIVE_RESERVED.may_load(storage)? {
+        Some(reserved) => reserved,
+        None => return Ok(None),
+    };
+    let unreconciled = previous_batches()
+        .idx
+        .reconciled
+        .prefix("false".to_string())
+        .range(storage, None, None, Order::Ascending)
+        .map(|item| item.map(|(_, b)| b))
+        .collect::<StdResult<Vec<Batch>>>()?;
+    let mut owed = reserved;
+    for batch in unreconciled {
+        let counts = match mode {
+            Owed::DueBy(now) => batch.est_unbond_end_time <= now,
+            Owed::PossiblyPaid(now) => {
+                batch.est_unbond_end_time <= now
+                    || !CHAIN_REPORTED_END.may_load(storage, batch.id)?.unwrap_or(false)
+            },
+        };
+        if counts {
+            owed = owed.checked_add(batch.amount_unclaimed)?;
+        }
+    }
+    Ok(Some(owed))
+}
+
+/// The recorded native rewards, and how much of them may be bonded now: never funds that matured
+/// or reconciled batches are owed (nothing while the reserve initialisation is pending), and never
+/// `deposit` (funds that arrived with the current message).
+pub(crate) fn reinvestable(
+    deps: cosmwasm_std::Deps,
+    env: &Env,
+    denom: &str,
+    deposit: Uint128,
+) -> StdResult<(Uint128, Uint128)> {
+    let unlocked = Coins(State::default().unlocked_coins.load(deps.storage)?).find(denom).amount;
+    let available =
+        match native_owed_to_batches(deps.storage, Owed::DueBy(env.block.time.seconds()))? {
+            Some(owed) => {
+                get_denom_balance(&deps.querier, env.contract.address.clone(), denom.into())?
+                    .saturating_sub(deposit)
+                    .saturating_sub(owed)
+            },
+            None => Uint128::zero(),
+        };
+    Ok((unlocked, unlocked.min(available)))
+}
+
+/// Where reinvested or swept funds may be delegated: active validators the chain has bonded right
+/// now (stake on a jailed or unbonded validator earns nothing), minus `exclude`.
+pub(crate) fn bonded_active_targets(
+    deps: cosmwasm_std::Deps,
+    exclude: &[String],
+) -> StdResult<Vec<String>> {
+    let mut active: Vec<String> = Default::default();
+    for v in VALIDATORS_ACTIVE.items(deps.storage, None, None, Order::Ascending) {
+        active.push(v?);
+    }
+    bonded_targets(&deps.querier, active, exclude)
+}
+
+/// Native sitting in the contract that nothing accounts for: not delegated, not recorded as
+/// rewards waiting to be reinvested, and not owed to a batch whose funds can already be here
+/// (reconciled, or matured). It comes from rewards
+/// withdrawn as a side effect of staking messages before they were recorded, and from unbonding
+/// funds that arrived after their batch was written down. Zero while the reserve initialisation is
+/// pending (what is owed is not known yet).
+pub(crate) fn idle_native(deps: cosmwasm_std::Deps, env: &Env) -> StdResult<IdleFundsResponse> {
+    idle_native_with_deposit(deps, env, Uint128::zero())
+}
+
+fn idle_native_with_deposit(
+    deps: cosmwasm_std::Deps,
+    env: &Env,
+    deposit: Uint128,
+) -> StdResult<IdleFundsResponse> {
+    let state = State::default();
+    let denom = state.denom.load(deps.storage)?;
+    let balance = get_denom_balance(&deps.querier, env.contract.address.clone(), denom.clone())?
+        .saturating_sub(deposit);
+    let unlocked = Coins(state.unlocked_coins.load(deps.storage)?).find(&denom).amount;
+    // Only batches whose funds can already be in the balance (reconciled, or matured by now):
+    // batches still unbonding have not been paid yet. This relies on accurate batch end times.
+    let owed_to_batches =
+        native_owed_to_batches(deps.storage, Owed::PossiblyPaid(env.block.time.seconds()))?
+            .unwrap_or(balance);
+    Ok(IdleFundsResponse {
+        denom,
+        balance,
+        unlocked,
+        owed_to_batches,
+        idle: balance.saturating_sub(unlocked).saturating_sub(owed_to_batches),
+    })
+}
+
+/// Owner only: delegate idle native (see `idle_native`) to the active validator with the smallest
+/// delegation. Proportional shares are locked in the hub so moving previously unpriced idle into
+/// delegated backing cannot raise the exchange rate. No fee is taken: idle funds are not all
+/// rewards.
+pub fn reinvest_idle(
+    deps: DepsMut,
+    env: Env,
+    sender: Addr,
+    amount: Option<Uint128>,
+) -> StdResult<Response> {
+    let state = State::default();
+    state.assert_owner(deps.storage, &sender)?;
+
+    let idle = idle_native(deps.as_ref(), &env)?;
+    let amount = amount.unwrap_or(idle.idle);
+    if amount.is_zero() {
+        return Err(StdError::generic_err("no idle funds to reinvest"));
+    }
+    if amount > idle.idle {
+        return Err(StdError::generic_err(format!(
+            "amount exceeds idle funds: {} > {}",
+            amount, idle.idle
+        )));
+    }
+
+    let all_delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let share_supply = state.steak_minted.load(deps.storage)?;
+    let pending =
+        pending_rewards_net(deps.as_ref(), &env, &all_delegations, &idle.denom, Uint128::zero())?;
+    let tracked_backing = Uint128::new(total_delegated(&all_delegations)?).checked_add(pending)?;
+    let dead_shares = compute_idle_sweep_shares(share_supply, amount, tracked_backing)?;
+
+    let validators = active_validator_list(deps.storage)?;
+    if validators.is_empty() {
+        return Err(StdError::generic_err("cannot reinvest without an active validator"));
+    }
+    let validators = bonded_targets(&deps.querier, validators, &[])?;
+    let target_delegations =
+        query_delegations(&deps.querier, &validators, &env.contract.address, &idle.denom)?;
+    let target =
+        target_delegations.iter().min_by_key(|d| d.amount).map(|d| d.validator.clone()).unwrap();
+
+    let mint_msg = if dead_shares.is_zero() {
+        None
+    } else {
+        let token_factory_type = state.token_factory_type.load(deps.storage)?;
+        let steak_denom = state.steak_denom.load(deps.storage)?;
+        Some(mint_steak_msg(&token_factory_type, &env.contract.address, &steak_denom, dead_shares))
+    };
+    if !dead_shares.is_zero() {
+        state.steak_minted.save(deps.storage, &share_supply.checked_add(dead_shares)?)?;
+        let dead = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
+        DEAD_SHARES.save(deps.storage, &dead.checked_add(dead_shares)?)?;
+    }
+
+    let event = Event::new("steakhub/reinvested_idle")
+        .add_attribute("validator", &target)
+        .add_attribute("amount", amount)
+        .add_attribute("idle_before", idle.idle)
+        .add_attribute("dead_shares", dead_shares);
+
+    let mut response = Response::new().add_submessage(SubMsg::reply_on_success(
+        Delegation::new(&target, amount.u128(), &idle.denom).to_cosmos_msg(),
+        REPLY_REGISTER_RECEIVED_COINS,
+    ));
+    if let Some(mint_msg) = mint_msg {
+        response = response.add_message(mint_msg);
+    }
+
+    Ok(response.add_event(event).add_attribute("action", "steakhub/reinvest_idle"))
 }
 
 /// NOTE: a `SubMsgResponse` may contain multiple coin-receiving events, must handle them
@@ -515,9 +879,16 @@ pub fn register_received_coins(
         return Ok(Response::new());
     }
 
+    // An event this cannot parse is skipped and counted rather than failing the reply, which
+    // would revert the staking message (and, for `RedelegateInactive`, the whole run). Native it
+    // carried then shows up as idle and can be restaked with `ReinvestIdle`.
     let mut received_coins = Coins(vec![]);
+    let mut unparsed = 0u32;
     for event in &events {
-        received_coins.add_many(&parse_coin_receiving_event(&env, event)?)?;
+        match parse_coin_receiving_event(&env, event) {
+            Ok(coins) => received_coins.add_many(&coins)?,
+            Err(_) => unparsed += 1,
+        }
     }
 
     let state = State::default();
@@ -527,7 +898,11 @@ pub fn register_received_coins(
         Ok(coins.0)
     })?;
 
-    Ok(Response::new().add_attribute("action", "steakhub/register_received_coins"))
+    let mut response = Response::new().add_attribute("action", "steakhub/register_received_coins");
+    if unparsed > 0 {
+        response = response.add_attribute("unparsed_coin_received", unparsed.to_string());
+    }
+    Ok(response)
 }
 
 fn parse_coin_receiving_event(env: &Env, event: &Event) -> StdResult<Coins> {
@@ -545,8 +920,26 @@ fn parse_coin_receiving_event(env: &Env, event: &Event) -> StdResult<Coins> {
         .ok_or_else(|| StdError::generic_err("cannot find `amount` attribute"))?
         .value;
 
+    // Parse coin by coin: an amount like `12uxyz,3<denom the parser rejects>` must still record
+    // the native 12 rather than drop the whole event.
     let amount = if *receiver == env.contract.address {
-        Coins::from_str(amount_str)?
+        match Coins::from_str(amount_str) {
+            Ok(coins) => coins,
+            Err(err) => {
+                let mut coins = Coins(vec![]);
+                let mut parsed_any = false;
+                for part in amount_str.split(',') {
+                    if let Ok(coin) = Coins::from_str(part.trim()) {
+                        coins.add_many(&coin)?;
+                        parsed_any = true;
+                    }
+                }
+                if !parsed_any {
+                    return Err(err);
+                }
+                coins
+            },
+        }
     } else {
         Coins(vec![])
     };
@@ -635,6 +1028,87 @@ pub fn submit_batch_deferred(reply: cosmwasm_std::Reply) -> Response {
         .add_event(Event::new("steakhub/submit_batch_deferred").add_attribute("reason", reason))
 }
 
+/// Reply for each undelegation `SubmitBatch` sends. The staking module reports when the unbonding
+/// actually completes (`unbond` event, `completion_time`); that, not `submit time +
+/// unbond_period`, is when the funds arrive. Set the batch's `est_unbond_end_time` to the latest
+/// completion among its undelegations, so a configured `unbond_period` that differs from the
+/// chain's cannot make `Reconcile` write the batch down before its funds are paid (or keep them
+/// waiting longer than needed). If the chain reports no completion time, the estimate stays.
+pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
+    let events = match reply.result {
+        SubMsgResult::Ok(response) => response.events,
+        SubMsgResult::Err(err) => return Err(StdError::generic_err(err)),
+    };
+    let mut response = Response::new();
+    if let Some(completion) = latest_unbond_completion(&events) {
+        let (batch_id, seen) = SUBMITTED_BATCH.load(deps.storage)?;
+        let completion = seen.map_or(completion, |seen| seen.max(completion));
+        SUBMITTED_BATCH.save(deps.storage, &(batch_id, Some(completion)))?;
+        CHAIN_REPORTED_END.save(deps.storage, batch_id, &true)?;
+        let mut batch = previous_batches().load(deps.storage, batch_id)?;
+        if batch.est_unbond_end_time != completion {
+            response = response.add_event(
+                Event::new("steakhub/unbond_completion_time")
+                    .add_attribute("id", batch_id.to_string())
+                    .add_attribute("estimated", batch.est_unbond_end_time.to_string())
+                    .add_attribute("completion_time", completion.to_string()),
+            );
+            batch.est_unbond_end_time = completion;
+            previous_batches().save(deps.storage, batch_id, &batch)?;
+        }
+    }
+    // Undelegating also withdraws the delegation's pending rewards; register them as usual.
+    let registered = register_received_coins(deps, env, events)?;
+    Ok(response.add_attributes(registered.attributes))
+}
+
+fn burn_steak_msg(
+    token_factory_type: &TokenFactoryType,
+    contract: &Addr,
+    steak_denom: String,
+    amount: Uint128,
+) -> CosmosMsg {
+    match token_factory_type {
+        TokenFactoryType::Kujira => {
+            <kujira::denom::MsgBurn as Into<CosmosMsg>>::into(kujira::denom::MsgBurn {
+                sender: contract.to_string(),
+                amount: Some(kujira::denom::Coin {
+                    denom: steak_denom,
+                    amount: amount.to_string(),
+                }),
+            })
+        },
+        TokenFactoryType::CosmWasm => <token_factory::denom::MsgBurn as Into<CosmosMsg>>::into(
+            token_factory::denom::MsgBurn {
+                sender: contract.to_string(),
+                amount: Some(token_factory::denom::Coin {
+                    denom: steak_denom,
+                    amount: amount.to_string(),
+                }),
+            },
+        ),
+        TokenFactoryType::Injective => {
+            <injective::denom::MsgBurn as Into<CosmosMsg>>::into(injective::denom::MsgBurn {
+                sender: contract.to_string(),
+                amount: Some(injective::denom::Coin {
+                    denom: steak_denom,
+                    amount: amount.to_string(),
+                }),
+            })
+        },
+        TokenFactoryType::Osmosis => {
+            <osmosis::denom::MsgBurn as Into<CosmosMsg>>::into(osmosis::denom::MsgBurn {
+                sender: contract.to_string(),
+                amount: Some(osmosis::denom::Coin {
+                    denom: steak_denom,
+                    amount: amount.to_string(),
+                }),
+                burn_from_address: contract.to_string(),
+            })
+        },
+    }
+}
+
 pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
     let state = State::default();
     let denom = state.denom.load(deps.storage)?;
@@ -692,62 +1166,21 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
         usteak_to_burn: Uint128::zero(),
         est_unbond_start_time: current_time + epoch_period,
     })?;
-    state.prev_denom.save(
-        deps.storage,
-        &get_denom_balance(&deps.querier, env.contract.address.clone(), denom)?,
-    )?;
 
+    SUBMITTED_BATCH.save(deps.storage, &(pending_batch.id, None))?;
     let undelegate_submsgs = new_undelegations
         .iter()
-        .map(|d| SubMsg {
-            id: REPLY_REGISTER_RECEIVED_COINS,
-            msg: d.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: ReplyOn::Never,
-        })
+        .map(|d| SubMsg::reply_on_success(d.to_cosmos_msg(), REPLY_UNDELEGATE))
         .collect::<Vec<_>>();
 
     let mut msgs = vec![];
     if !pending_batch.usteak_to_burn.is_zero() {
-        let burn_msg = match token_factory_type {
-            TokenFactoryType::Kujira => {
-                <kujira::denom::MsgBurn as Into<CosmosMsg>>::into(kujira::denom::MsgBurn {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(kujira::denom::Coin {
-                        denom: steak_denom,
-                        amount: pending_batch.usteak_to_burn.to_string(),
-                    }),
-                })
-            },
-            TokenFactoryType::CosmWasm => <token_factory::denom::MsgBurn as Into<CosmosMsg>>::into(
-                token_factory::denom::MsgBurn {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(token_factory::denom::Coin {
-                        denom: steak_denom,
-                        amount: pending_batch.usteak_to_burn.to_string(),
-                    }),
-                },
-            ),
-            TokenFactoryType::Injective => {
-                <injective::denom::MsgBurn as Into<CosmosMsg>>::into(injective::denom::MsgBurn {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(injective::denom::Coin {
-                        denom: steak_denom,
-                        amount: pending_batch.usteak_to_burn.to_string(),
-                    }),
-                })
-            },
-            TokenFactoryType::Osmosis => {
-                <osmosis::denom::MsgBurn as Into<CosmosMsg>>::into(osmosis::denom::MsgBurn {
-                    sender: env.contract.address.to_string(),
-                    amount: Some(osmosis::denom::Coin {
-                        denom: steak_denom,
-                        amount: pending_batch.usteak_to_burn.to_string(),
-                    }),
-                    burn_from_address: env.contract.address.to_string(),
-                })
-            },
-        };
+        let burn_msg = burn_steak_msg(
+            &token_factory_type,
+            &env.contract.address,
+            steak_denom,
+            pending_batch.usteak_to_burn,
+        );
         // yes.. this will fail if supply is less than the amount to burn. this is intentional.
         state.steak_minted.save(deps.storage, &(usteak_supply - pending_batch.usteak_to_burn))?;
         msgs.push(burn_msg);
@@ -888,6 +1321,7 @@ pub fn reconcile(mut deps: DepsMut, env: Env) -> StdResult<Response> {
         batch.reconciled = true;
         previous_batches().save(deps.storage, batch.id, batch)?;
         RECONCILE_OBSERVED_HEIGHTS.remove(deps.storage, batch.id);
+        CHAIN_REPORTED_END.remove(deps.storage, batch.id);
     }
     let newly_reserved: Uint128 = batches.iter().map(|b| b.amount_unclaimed).sum();
     let native_reserved = native_reserved.checked_add(newly_reserved)?;
@@ -1109,6 +1543,7 @@ pub(crate) fn advance_reserve_initialization(
             if !batch.reconciled {
                 batch.reconciled = true;
                 RECONCILE_OBSERVED_HEIGHTS.remove(deps.storage, batch.id);
+                CHAIN_REPORTED_END.remove(deps.storage, batch.id);
             }
             previous_batches().save(deps.storage, batch.id, &batch)?;
         }
@@ -1313,11 +1748,16 @@ pub fn withdraw_unbonded(
 // Ownership and management logics
 //--------------------------------------------------------------------------------------------------
 
-pub fn rebalance(deps: DepsMut, env: Env, minimum: Uint128) -> StdResult<Response> {
+/// Owner only. Even out stake across the active validators the chain has bonded, draining
+/// validators that are paused, removed, or not bonded. Each move is an isolated submessage (see
+/// `RedelegateInactive`), and at most `REDELEGATE_INACTIVE_MAX_LIMIT` moves are sent per call.
+///
+/// Owner only because every redelegation locks its destination as a redelegation source for an
+/// unbonding period; a permissionless caller could otherwise keep the owner from moving stake off
+/// a validator.
+pub fn rebalance(deps: DepsMut, env: Env, sender: Addr, minimum: Uint128) -> StdResult<Response> {
     let state = State::default();
-    let denom = state.denom.load(deps.storage)?;
-
-    let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    state.assert_owner(deps.storage, &sender)?;
 
     let mut validators_active: Vec<String> = Default::default();
     for v in VALIDATORS_ACTIVE.items(deps.storage, None, None, Order::Ascending) {
@@ -1326,31 +1766,25 @@ pub fn rebalance(deps: DepsMut, env: Env, minimum: Uint128) -> StdResult<Respons
     if validators_active.is_empty() {
         return Err(StdError::generic_err("cannot rebalance without an active validator"));
     }
+    let targets = bonded_targets(&deps.querier, validators_active, &[])?;
 
-    let new_redelegations =
-        compute_redelegations_for_rebalancing(validators_active, &delegations, minimum);
+    let denom = state.denom.load(deps.storage)?;
+    let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let mut new_redelegations =
+        compute_redelegations_for_rebalancing(targets, &delegations, minimum, &denom);
+    new_redelegations.truncate(REDELEGATE_INACTIVE_MAX_LIMIT as usize);
 
-    state
-        .prev_denom
-        .save(deps.storage, &get_denom_balance(&deps.querier, env.contract.address, denom)?)?;
-
-    let redelegate_submsgs = new_redelegations
-        .iter()
-        .map(|rd| SubMsg {
-            id: REPLY_REGISTER_RECEIVED_COINS,
-            msg: rd.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: ReplyOn::Never,
-        })
-        .collect::<Vec<_>>();
-
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     let amount: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
-
-    let event = Event::new("steakhub/rebalanced").add_attribute("amount_moved", amount.to_string());
+    events.push(
+        Event::new("steakhub/rebalanced")
+            .add_attribute("amount_planned", amount.to_string())
+            .add_attribute("redelegations", new_redelegations.len().to_string()),
+    );
 
     Ok(Response::new()
-        .add_submessages(redelegate_submsgs)
-        .add_event(event)
+        .add_submessages(submsgs)
+        .add_events(events)
         .add_attribute("action", "steakhub/rebalance"))
 }
 
@@ -1455,30 +1889,7 @@ pub fn redelegate_inactive(
         .sum();
     let planned_total: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
 
-    if !new_redelegations.is_empty() {
-        state.prev_denom.save(
-            deps.storage,
-            &get_denom_balance(&deps.querier, env.contract.address.clone(), denom)?,
-        )?;
-    }
-
-    let mut submsgs = Vec::with_capacity(new_redelegations.len());
-    let mut events = Vec::with_capacity(new_redelegations.len() + 1);
-    for (index, rd) in new_redelegations.iter().enumerate() {
-        submsgs.push(SubMsg {
-            id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
-            msg: rd.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: REDELEGATE_INACTIVE_REPLY_ON,
-        });
-        events.push(
-            Event::new("steakhub/redelegation_planned")
-                .add_attribute("index", index.to_string())
-                .add_attribute("validator_from", &rd.src)
-                .add_attribute("validator_to", &rd.dst)
-                .add_attribute("amount", rd.amount.to_string()),
-        );
-    }
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     events.push(
         Event::new("steakhub/redelegated_inactive")
             .add_attribute("redelegations", new_redelegations.len().to_string())
@@ -1519,18 +1930,18 @@ fn redelegation_skipped(id: u64, reason: String) -> Response {
     )
 }
 
-/// Reply for a `RedelegateInactive` redelegation; only sent on failure. The staking module refused
-/// it and its state changes are already reverted, so record it for the operator to re-run later.
-/// Rewards withdrawn by successful redelegations are harvested and reinvested by the callbacks
-/// appended to `RedelegateInactive`.
-pub fn redelegate_inactive_reply(reply: Reply) -> Response {
+/// Reply for a `RedelegateInactive` redelegation. Success registers the staking rewards the
+/// redelegation withdrew, as for every other staking message; failure (the staking module refused
+/// it, and its state changes are already reverted) is recorded so the operator knows to re-run.
+pub fn redelegate_inactive_reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     match reply.result {
-        SubMsgResult::Err(err) => redelegation_skipped(reply.id, err),
-        SubMsgResult::Ok(_) => Response::new(),
+        SubMsgResult::Ok(response) => register_received_coins(deps, env, response.events),
+        SubMsgResult::Err(err) => Ok(redelegation_skipped(reply.id, err)),
     }
 }
 
-const REDELEGATE_INACTIVE_REPLY_ON: ReplyOn = ReplyOn::Error;
+// Success is needed too: the redelegation withdraws pending rewards, which must be registered.
+const REDELEGATE_INACTIVE_REPLY_ON: ReplyOn = ReplyOn::Always;
 
 pub fn remove_validator(
     deps: DepsMut,
@@ -1551,36 +1962,30 @@ pub fn remove_validator(
     }
     VALIDATORS.remove(deps.storage, &validator)?;
     VALIDATORS_ACTIVE.remove(deps.storage, &validator)?;
-    let mut validators: Vec<String> = Default::default();
-    for v in VALIDATORS.items(deps.storage, None, None, Order::Ascending) {
-        validators.push(v?);
-    }
-
-    let delegations = query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
+    // Only stake that is actually there needs a destination: a validator holding nothing is
+    // removed even when no active validator is bonded right now.
     let delegation_to_remove =
         query_delegation(&deps.querier, &validator, &env.contract.address, &denom)?;
-    let new_redelegations =
-        compute_redelegations_for_removal(&delegation_to_remove, &delegations, &denom);
-
-    state
-        .prev_denom
-        .save(deps.storage, &get_denom_balance(&deps.querier, env.contract.address, denom)?)?;
-
-    let redelegate_submsgs = new_redelegations
-        .iter()
-        .map(|d| SubMsg {
-            id: REPLY_REGISTER_RECEIVED_COINS,
-            msg: d.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: ReplyOn::Never,
-        })
-        .collect::<Vec<_>>();
-
-    let event = Event::new("steak/validator_removed").add_attribute("validator", validator);
+    let (submsgs, mut events) = if delegation_to_remove.amount == 0 {
+        (vec![], vec![])
+    } else {
+        // Spread the removed stake over the active validators the chain has bonded, never onto a
+        // paused or jailed one. Each move is isolated (see `RedelegateInactive`): one the staking
+        // module refuses is skipped and reported, and what stays on the removed (now inactive)
+        // validator can be moved later with `RedelegateInactive`.
+        let validators = bonded_targets(&deps.querier, active_validator_list(deps.storage)?, &[])?;
+        let delegations =
+            query_delegations(&deps.querier, &validators, &env.contract.address, &denom)?;
+        let mut new_redelegations =
+            compute_redelegations_for_removal(&delegation_to_remove, &delegations, &denom);
+        new_redelegations.truncate(REDELEGATE_INACTIVE_MAX_LIMIT as usize);
+        isolated_redelegations(&new_redelegations)
+    };
+    events.push(Event::new("steak/validator_removed").add_attribute("validator", validator));
 
     Ok(Response::new()
-        .add_submessages(redelegate_submsgs)
-        .add_event(event)
+        .add_submessages(submsgs)
+        .add_events(events)
         .add_attribute("action", "steakhub/remove_validator"))
 }
 
@@ -1798,12 +2203,8 @@ pub fn redelegate(
         msg: Redelegation::new(&validator_from, &validator_to, delegation.amount, &denom)
             .to_cosmos_msg(),
         gas_limit: None,
-        reply_on: ReplyOn::Never,
+        reply_on: ReplyOn::Success,
     };
-
-    state
-        .prev_denom
-        .save(deps.storage, &get_denom_balance(&deps.querier, env.contract.address, denom)?)?;
 
     let event = Event::new("steak/redelegate")
         .add_attribute("validator_from", validator_from)

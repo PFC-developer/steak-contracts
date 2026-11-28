@@ -9,9 +9,9 @@ use cosmwasm_std::{
 use cw20::{Cw20ExecuteMsg, MinterResponse};
 use cw20_base::msg::InstantiateMsg as Cw20InstantiateMsg;
 use pfc_steak::hub::{
-    Batch, CallbackMsg, ConfigResponse, ExecuteMsg, InstantiateMsg, PendingBatch, QueryMsg,
-    ReceiveMsg, StateResponse, UnbondRequest, UnbondRequestsByBatchResponseItem,
-    UnbondRequestsByUserResponseItem,
+    Batch, CallbackMsg, ConfigResponse, ExecuteMsg, IdleFundsResponse, InstantiateMsg,
+    PendingBatch, QueryMsg, ReceiveMsg, StateResponse, UnbondRequest,
+    UnbondRequestsByBatchResponseItem, UnbondRequestsByUserResponseItem,
 };
 
 use super::{
@@ -21,14 +21,16 @@ use super::{
 use crate::{
     contract::{
         REDELEGATE_INACTIVE_MAX_LIMIT, REPLY_INSTANTIATE_TOKEN, REPLY_REDELEGATE_INACTIVE_BASE,
-        REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, execute, instantiate, migrate, reply,
+        REPLY_REGISTER_RECEIVED_COINS, REPLY_SUBMIT_BATCH, REPLY_UNDELEGATE, execute, instantiate,
+        migrate, reply,
     },
     helpers::{parse_coin, parse_received_fund},
     math::{
-        compute_redelegations_for_inactive, compute_redelegations_for_rebalancing,
-        compute_redelegations_for_removal, compute_undelegations, reconcile_batches,
+        compute_idle_sweep_shares, compute_redelegations_for_inactive,
+        compute_redelegations_for_rebalancing, compute_redelegations_for_removal,
+        compute_undelegations, reconcile_batches,
     },
-    state::{NATIVE_RESERVED, State},
+    state::{DEAD_SHARES, NATIVE_RESERVED, State},
     types::{Coins, Delegation, Redelegation, Undelegation},
 };
 
@@ -330,7 +332,7 @@ fn bonding() {
     // will know about it 1 - delegate
     // 2 - mint token (to ourselves)
     // 3 - send/transfer it
-    assert_eq!(res.messages.len(), 3);
+    assert_eq!(res.messages.len(), 4);
     assert_eq!(
         res.messages[0],
         SubMsg::reply_on_success(
@@ -344,7 +346,7 @@ fn bonding() {
             contract_addr: "steak_token".to_string(),
             msg: to_json_binary(&Cw20ExecuteMsg::Mint {
                 recipient: "cosmos2contract".to_string(),
-                amount: Uint128::new(1_000_000),
+                amount: Uint128::new(999_000),
             })
             .unwrap(),
             funds: vec![],
@@ -359,7 +361,7 @@ fn bonding() {
             contract_addr: "steak_token".to_string(),
             msg: to_json_binary(&Cw20ExecuteMsg::Transfer {
                 recipient: "user_1".to_string(),
-                amount: Uint128::new(1000000),
+                amount: Uint128::new(999_000),
             })
             .unwrap(),
             funds: vec![],
@@ -367,6 +369,20 @@ fn bonding() {
         gas_limit: None,
         reply_on: ReplyOn::Never,
     });
+
+    // First bond at zero supply: 1000 dead shares (MIN_DEAD_SHARES) are minted to the hub itself.
+    assert_eq!(
+        res.messages.last().unwrap(),
+        &SubMsg::new(CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: "steak_token".to_string(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Mint {
+                recipient: MOCK_CONTRACT_ADDR.to_string(),
+                amount: Uint128::new(1_000),
+            })
+            .unwrap(),
+            funds: vec![],
+        }))
+    );
 
     // Bond when there are existing delegations, and Luna:Steak exchange rate is >1
     // Previously user 1 delegated 1,000,000 uluna. We assume we have accumulated 2.5% yield at
@@ -482,7 +498,20 @@ fn bond_ex() {
     // will know about it 1 - delegate
     // 2 - mint token (to ourselves)
     // 3 - send/transfer it
-    assert_eq!(res.messages.len(), 2);
+    assert_eq!(res.messages.len(), 3);
+    // First bond at zero supply: 1000 dead shares (MIN_DEAD_SHARES) are minted to the hub itself.
+    assert_eq!(
+        res.messages.last().unwrap(),
+        &SubMsg::new(CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: "steak_token".to_string(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Mint {
+                recipient: MOCK_CONTRACT_ADDR.to_string(),
+                amount: Uint128::new(1_000),
+            })
+            .unwrap(),
+            funds: vec![],
+        }))
+    );
     assert_eq!(
         res.messages[0],
         SubMsg::reply_on_success(
@@ -496,7 +525,7 @@ fn bond_ex() {
             contract_addr: "steak_token".to_string(),
             msg: to_json_binary(&Cw20ExecuteMsg::Mint {
                 recipient: "user_1".to_string(),
-                amount: Uint128::new(1_000_000),
+                amount: Uint128::new(999_000),
             })
             .unwrap(),
             funds: vec![],
@@ -553,7 +582,10 @@ fn harvesting() {
         id: 0,
         msg: CosmosMsg::Wasm(WasmMsg::Execute {
             contract_addr: MOCK_CONTRACT_ADDR.to_string(),
-            msg: to_json_binary(&ExecuteMsg::Callback(CallbackMsg::Reinvest {})).unwrap(),
+            msg: to_json_binary(&ExecuteMsg::Callback(CallbackMsg::ReinvestIfNeeded {
+                exclude: vec![],
+            }))
+            .unwrap(),
             funds: vec![],
         }),
         gas_limit: None,
@@ -571,7 +603,6 @@ fn harvesting_and_reinvesting_after_inactive_redelegation() {
         Delegation::new("bob", 200, "uxyz"),
         Delegation::new("charlie", 300, "uxyz"),
     ]);
-    state.prev_denom.save(deps.as_mut().storage, &Uint128::new(100)).unwrap();
 
     let err = execute(
         deps.as_mut(),
@@ -617,11 +648,14 @@ fn harvesting_and_reinvesting_after_inactive_redelegation() {
             exclude: vec![],
         }),
     ]);
-    assert_eq!(state.prev_denom.load(deps.as_ref().storage).unwrap(), Uint128::new(100));
 
     deps.querier.set_bank_balances(&[Coin::new(150, "uxyz")]);
+    // The redelegations' and the harvest's withdrawals were registered as 50 uxyz of rewards.
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(50, "uxyz")]).unwrap();
+    // No active validator bonded: skip, keeping the 50 recorded for a later harvest, rather than
+    // revert the harvest (or the redelegations this follows).
     deps.querier.set_bonded_validators(&[]);
-    let err = execute(
+    let res = execute(
         deps.as_mut(),
         mock_env(),
         mock_info(MOCK_CONTRACT_ADDR, &[]),
@@ -629,8 +663,11 @@ fn harvesting_and_reinvesting_after_inactive_redelegation() {
             exclude: vec![],
         }),
     )
-    .unwrap_err();
-    assert_eq!(err, StdError::generic_err("cannot reinvest without a bonded active validator"));
+    .unwrap();
+    assert!(res.messages.is_empty());
+    assert!(
+        res.attributes.iter().any(|a| a.key == "reason" && a.value == "no bonded active validator")
+    );
 
     // alice has the smallest delegation but is no longer bonded, so reinvest with bob instead.
     deps.querier.set_bonded_validators(&["bob", "charlie"]);
@@ -643,9 +680,15 @@ fn harvesting_and_reinvesting_after_inactive_redelegation() {
         }),
     )
     .unwrap();
-    assert_eq!(res.messages[0], SubMsg::new(Delegation::new("bob", 45, "uxyz").to_cosmos_msg()));
+    assert_eq!(
+        res.messages[0],
+        SubMsg::reply_on_success(
+            Delegation::new("bob", 45, "uxyz").to_cosmos_msg(),
+            REPLY_REGISTER_RECEIVED_COINS
+        )
+    );
 
-    state.prev_denom.save(deps.as_mut().storage, &Uint128::new(150)).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
     let res = execute(
         deps.as_mut(),
         mock_env(),
@@ -732,10 +775,10 @@ fn reinvesting() {
 
     assert_eq!(res.messages.len(), 2);
     assert_eq!(res.messages[0], SubMsg {
-        id: 0,
+        id: REPLY_REGISTER_RECEIVED_COINS,
         msg: Delegation::new("bob", 234 - 23, "uxyz").to_cosmos_msg(),
         gas_limit: None,
-        reply_on: ReplyOn::Never,
+        reply_on: ReplyOn::Success,
     });
     let send_msg = BankMsg::Send {
         to_address: "the_fee_man".into(),
@@ -792,10 +835,10 @@ fn reinvesting_fee_split() {
 
     assert_eq!(res.messages.len(), 2);
     assert_eq!(res.messages[0], SubMsg {
-        id: 0,
+        id: REPLY_REGISTER_RECEIVED_COINS,
         msg: Delegation::new("bob", 234 - 23, "uxyz").to_cosmos_msg(),
         gas_limit: None,
-        reply_on: ReplyOn::Never,
+        reply_on: ReplyOn::Success,
     });
     let send_msg = pfc_fee_split::fee_split_msg::ExecuteMsg::Deposit {
         flush: false,
@@ -1002,21 +1045,21 @@ fn submitting_batch() {
         res.messages[0],
         SubMsg::reply_on_success(
             Undelegation::new("alice", 31732, "uxyz").to_cosmos_msg(),
-            REPLY_REGISTER_RECEIVED_COINS
+            REPLY_UNDELEGATE
         )
     );
     assert_eq!(
         res.messages[1],
         SubMsg::reply_on_success(
             Undelegation::new("bob", 31733, "uxyz").to_cosmos_msg(),
-            REPLY_REGISTER_RECEIVED_COINS
+            REPLY_UNDELEGATE
         )
     );
     assert_eq!(
         res.messages[2],
         SubMsg::reply_on_success(
             Undelegation::new("charlie", 31732, "uxyz").to_cosmos_msg(),
-            REPLY_REGISTER_RECEIVED_COINS,
+            REPLY_UNDELEGATE,
         )
     );
     assert_eq!(res.messages[3], SubMsg {
@@ -1465,20 +1508,18 @@ fn removing_validator() {
         .unwrap();
 
     assert_eq!(res.messages.len(), 2);
-    assert_eq!(
-        res.messages[0],
-        SubMsg::reply_on_success(
-            Redelegation::new("charlie", "alice", 170833, "uxyz").to_cosmos_msg(),
-            REPLY_REGISTER_RECEIVED_COINS,
-        ),
-    );
-    assert_eq!(
-        res.messages[1],
-        SubMsg::reply_on_success(
-            Redelegation::new("charlie", "bob", 170833, "uxyz").to_cosmos_msg(),
-            REPLY_REGISTER_RECEIVED_COINS,
-        ),
-    );
+    assert_eq!(res.messages[0], SubMsg {
+        id: REPLY_REDELEGATE_INACTIVE_BASE,
+        msg: Redelegation::new("charlie", "alice", 170833, "uxyz").to_cosmos_msg(),
+        gas_limit: None,
+        reply_on: ReplyOn::Always,
+    },);
+    assert_eq!(res.messages[1], SubMsg {
+        id: REPLY_REDELEGATE_INACTIVE_BASE + 1,
+        msg: Redelegation::new("charlie", "bob", 170833, "uxyz").to_cosmos_msg(),
+        gas_limit: None,
+        reply_on: ReplyOn::Always,
+    },);
 
     let validators = state.validators.load(deps.as_ref().storage).unwrap();
     assert_eq!(validators, vec![String::from("alice"), String::from("bob")],);
@@ -1900,7 +1941,8 @@ fn computing_redelegations_for_rebalancing() {
         compute_redelegations_for_rebalancing(
             active_validators,
             &current_delegations,
-            Uint128::from(10u64)
+            Uint128::from(10u64),
+            "uxyz",
         ),
         expected,
     );
@@ -1908,31 +1950,67 @@ fn computing_redelegations_for_rebalancing() {
     let partially_active =
         vec!["alice".to_string(), "charlie".to_string(), "dave".to_string(), "evan".to_string()];
 
+    // bob is not a target, so his 1234 is drained in full (it used to be left behind because it
+    // was below the per-validator target).
+    // per target = 202358 / 4 = 50589, remainder 2: alice 50590, charlie 50590, dave/evan 50589
+    // sources: bob 1234 (all), alice 18830, charlie 38298; destinations: dave 10118, evan 48244
     let partially_expected = vec![
-        Redelegation::new("alice", "dave", 10118, "uxyz"),
-        Redelegation::new("alice", "evan", 8712, "uxyz"),
-        Redelegation::new("charlie", "evan", 38299, "uxyz"),
+        Redelegation::new("bob", "dave", 1234, "uxyz"),
+        Redelegation::new("alice", "dave", 8884, "uxyz"),
+        Redelegation::new("alice", "evan", 9946, "uxyz"),
+        Redelegation::new("charlie", "evan", 38298, "uxyz"),
     ];
     assert_eq!(
         compute_redelegations_for_rebalancing(
             partially_active.clone(),
             &current_delegations,
-            Uint128::from(10u64)
+            Uint128::from(10u64),
+            "uxyz",
         ),
         partially_expected,
     );
 
+    // dave's 10118 shortfall is under the minimum, so only evan receives; bob is still drained.
     let partially_expected_minimums = vec![
+        Redelegation::new("bob", "evan", 1234, "uxyz"),
         Redelegation::new("alice", "evan", 18830, "uxyz"),
-        Redelegation::new("charlie", "evan", 29414, "uxyz"),
+        Redelegation::new("charlie", "evan", 28180, "uxyz"),
     ];
     assert_eq!(
         compute_redelegations_for_rebalancing(
             partially_active,
             &current_delegations,
-            Uint128::from(15_000u64)
+            Uint128::from(15_000u64),
+            "uxyz",
         ),
         partially_expected_minimums,
+    );
+
+    // A target with no delegation at all is topped up too.
+    assert_eq!(
+        compute_redelegations_for_rebalancing(
+            vec!["alice".to_string(), "frank".to_string()],
+            &[Delegation::new("alice", 1000, "uxyz")],
+            Uint128::zero(),
+            "uxyz",
+        ),
+        vec![Redelegation::new("alice", "frank", 500, "uxyz")],
+    );
+
+    // The threshold may suppress target-to-target dust, but it must not strand a non-target. The
+    // only destination is short by one, below the threshold of ten.
+    assert_eq!(
+        compute_redelegations_for_rebalancing(
+            vec!["alice".to_string(), "bob".to_string()],
+            &[
+                Delegation::new("alice", 100, "uxyz"),
+                Delegation::new("bob", 100, "uxyz"),
+                Delegation::new("charlie", 1, "uxyz"),
+            ],
+            Uint128::new(10),
+            "uxyz",
+        ),
+        vec![Redelegation::new("charlie", "alice", 1, "uxyz")],
     );
 }
 
@@ -2503,6 +2581,184 @@ fn reconcile_does_not_count_funds_owed_to_reconciled_batches() {
 }
 
 #[test]
+fn reinvest_restakes_recorded_side_effect_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 333334, "uxyz"),
+        Delegation::new("bob", 333333, "uxyz"),
+        Delegation::new("charlie", 333333, "uxyz"),
+    ]);
+    // 300 uxyz of rewards were withdrawn automatically by earlier bonds / unbonds / redelegations
+    // and recorded; the old balance-delta baseline would have seen no new rewards at all.
+    deps.querier.set_bank_balances(&[Coin::new(300, "uxyz")]);
+    state.prev_denom.save(deps.as_mut().storage, &Uint128::new(300)).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(300, "uxyz")]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::Reinvest {}),
+    )
+    .unwrap();
+    assert_eq!(
+        res.messages[0],
+        SubMsg::reply_on_success(
+            Delegation::new("bob", 270, "uxyz").to_cosmos_msg(),
+            REPLY_REGISTER_RECEIVED_COINS
+        )
+    );
+    assert_eq!(
+        res.messages[1],
+        SubMsg::new(CosmosMsg::Bank(BankMsg::Send {
+            to_address: "the_fee_man".into(),
+            amount: vec![Coin::new(30, "uxyz")],
+        }))
+    );
+    assert!(state.unlocked_coins.load(deps.as_ref().storage).unwrap().is_empty());
+}
+
+#[test]
+fn reinvest_never_bonds_funds_owed_to_batches() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 333334, "uxyz"),
+        Delegation::new("bob", 333333, "uxyz"),
+        Delegation::new("charlie", 333333, "uxyz"),
+    ]);
+    // A matured batch is owed 400 of the 500 balance, so only 100 of the 300 recorded can be
+    // bonded.
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(400),
+        amount_unclaimed: Uint128::new(400),
+        est_unbond_end_time: 100,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(500, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(300, "uxyz")]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::Reinvest {}),
+    )
+    .unwrap();
+    assert_eq!(
+        res.messages[0],
+        SubMsg::reply_on_success(
+            Delegation::new("bob", 90, "uxyz").to_cosmos_msg(),
+            REPLY_REGISTER_RECEIVED_COINS
+        )
+    );
+    // The rest stays recorded for a later reinvest.
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        200, "uxyz"
+    )]);
+}
+
+#[test]
+fn querying_and_reinvesting_idle_funds() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 333334, "uxyz"),
+        Delegation::new("bob", 333333, "uxyz"),
+        Delegation::new("charlie", 333333, "uxyz"),
+    ]);
+    // Balance 1000: 100 recorded rewards, 200 owed to a matured batch whose funds are here. A
+    // batch still unbonding (300) is not paid yet, so its claim is not on this balance: 700 is
+    // idle.
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(300),
+        amount_unclaimed: Uint128::new(300),
+        est_unbond_end_time: u64::MAX,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    let batch = Batch {
+        id: 2,
+        reconciled: false,
+        total_shares: Uint128::new(200),
+        amount_unclaimed: Uint128::new(200),
+        est_unbond_end_time: 100,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    // Batch 1's end was reported by the chain, so before it the funds certainly have not arrived.
+    crate::state::CHAIN_REPORTED_END.save(deps.as_mut().storage, 1, &true).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(100, "uxyz")]).unwrap();
+
+    let idle: IdleFundsResponse = query_helper(deps.as_ref(), QueryMsg::IdleFunds {});
+    assert_eq!(idle, IdleFundsResponse {
+        denom: "uxyz".to_string(),
+        balance: Uint128::new(1000),
+        unlocked: Uint128::new(100),
+        owed_to_batches: Uint128::new(200),
+        idle: Uint128::new(700),
+    });
+
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("jake", &[]), ExecuteMsg::ReinvestIdle {
+            amount: None,
+        })
+        .unwrap_err();
+    assert_eq!(err, StdError::generic_err("unauthorized: sender is not owner"));
+
+    let err =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::ReinvestIdle {
+            amount: Some(Uint128::new(701)),
+        })
+        .unwrap_err();
+    assert_eq!(err, StdError::generic_err("amount exceeds idle funds: 701 > 700"));
+
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::ReinvestIdle {
+            amount: None,
+        })
+        .unwrap();
+    assert_eq!(res.messages, vec![SubMsg::reply_on_success(
+        Delegation::new("bob", 700, "uxyz").to_cosmos_msg(),
+        REPLY_REGISTER_RECEIVED_COINS,
+    )]);
+}
+
+#[test]
+fn bonding_prices_in_rewards_not_yet_restaked() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    // 100 of recorded rewards belong to existing holders: 90 after the 10% fee. Backing is
+    // 1000 + 90 = 1090 per 1000 shares, so a 1090 deposit buys 1000 shares, not 1090.
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(100, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(100 + 1090, "uxyz")]);
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1090, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let minted = bonded.attributes.iter().find(|a| a.key == "usteak_minted").unwrap();
+    assert_eq!(minted.value, "1000");
+}
+
+#[test]
 fn reconcile_waits_for_every_matured_batch_before_accounting() {
     let mut deps = setup_test();
     let state = State::default();
@@ -2630,7 +2886,8 @@ fn reinvest_after_redelegation_skips_excluded_validators() {
         Delegation::new("charlie", 300, "uxyz"),
     ]);
     deps.querier.set_bonded_validators(&["alice", "bob", "charlie"]);
-    state.prev_denom.save(deps.as_mut().storage, &Uint128::new(100)).unwrap();
+    // The redelegations and the harvest recorded 50 of rewards.
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(50, "uxyz")]).unwrap();
     deps.querier.set_bank_balances(&[Coin::new(150, "uxyz")]);
 
     // The harvest passes the exclude list on to the reinvest.
@@ -2661,7 +2918,13 @@ fn reinvest_after_redelegation_skips_excluded_validators() {
         }),
     )
     .unwrap();
-    assert_eq!(res.messages[0], SubMsg::new(Delegation::new("bob", 45, "uxyz").to_cosmos_msg()));
+    assert_eq!(
+        res.messages[0],
+        SubMsg::reply_on_success(
+            Delegation::new("bob", 45, "uxyz").to_cosmos_msg(),
+            REPLY_REGISTER_RECEIVED_COINS
+        )
+    );
 
     // Older callback messages without the field still parse.
     let legacy: CallbackMsg = cosmwasm_std::from_json(br#"{"reinvest_if_needed":{}}"#).unwrap();
@@ -3253,4 +3516,726 @@ fn a_pending_migration_says_what_to_do_next() {
     let res = migrate(deps.as_mut(), mock_env(), Default::default()).unwrap();
     let next = res.attributes.iter().find(|a| a.key == "next_step").unwrap();
     assert!(next.value.starts_with("send Reconcile in later blocks"), "{}", next.value);
+}
+
+#[test]
+fn reinvest_if_needed_skips_rewards_that_cannot_be_bonded_yet() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 100, "uxyz"),
+        Delegation::new("bob", 200, "uxyz"),
+    ]);
+    // 200 recorded, but a matured batch awaiting Reconcile is owed the whole 400 balance.
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(200, "uxyz")]).unwrap();
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(400),
+        amount_unclaimed: Uint128::new(400),
+        est_unbond_end_time: 100,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(400, "uxyz")]);
+
+    // Reinvest itself refuses; the callback after RedelegateInactive skips instead of reverting
+    // the redelegations.
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::ReinvestIfNeeded {
+            exclude: vec![],
+        }),
+    )
+    .unwrap();
+    assert!(res.messages.is_empty());
+    assert_eq!(res.attributes, vec![cosmwasm_std::Attribute::new(
+        "action",
+        "steakhub/reinvest_not_needed"
+    )]);
+
+    // While the reserve initialisation is pending, what batches are owed is unknown: nothing is
+    // bondable and nothing counts as idle.
+    NATIVE_RESERVED.remove(deps.as_mut().storage);
+    let idle: IdleFundsResponse = query_helper(deps.as_ref(), QueryMsg::IdleFunds {});
+    assert_eq!(idle.idle, Uint128::zero());
+}
+
+#[test]
+fn idle_funds_do_not_count_in_bond_pricing() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    // 100 idle (not recorded, not owed). Anyone could raise idle with a plain transfer, so it is
+    // not part of the backing bonds are priced against: 1000 per 1000 shares.
+    deps.querier.set_bank_balances(&[Coin::new(100 + 1100, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1100, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let minted = bonded.attributes.iter().find(|a| a.key == "usteak_minted").unwrap();
+    assert_eq!(minted.value, "1100");
+}
+
+#[test]
+fn reinvest_idle_locks_shares_instead_of_raising_the_exchange_rate() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 800, "uxyz"),
+        Delegation::new("bob", 600, "uxyz"),
+        Delegation::new("charlie", 600, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 2000);
+    deps.querier.set_bank_balances(&[Coin::new(2000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::ReinvestIdle {
+            amount: None,
+        })
+        .unwrap();
+
+    assert_eq!(res.messages[0].msg, Delegation::new("bob", 2000, "uxyz").to_cosmos_msg());
+    assert_eq!(
+        res.messages[1],
+        SubMsg::new(CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: "steak_token".to_string(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Mint {
+                recipient: MOCK_CONTRACT_ADDR.to_string(),
+                amount: Uint128::new(2000),
+            })
+            .unwrap(),
+            funds: vec![],
+        }))
+    );
+    assert_eq!(DEAD_SHARES.load(deps.as_ref().storage).unwrap(), Uint128::new(2000));
+    let event = res.events.iter().find(|e| e.ty == "steakhub/reinvested_idle").unwrap();
+    assert!(event.attributes.iter().any(|a| a.key == "dead_shares" && a.value == "2000"));
+
+    // Division rounds up: a sweep may never leave a one-unit exchange-rate increase to capture.
+    assert_eq!(
+        compute_idle_sweep_shares(Uint128::new(3), Uint128::new(1), Uint128::new(2)).unwrap(),
+        Uint128::new(2)
+    );
+}
+
+#[test]
+fn reinvest_idle_only_stakes_to_bonded_active_validators() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 300, "uxyz"),
+        Delegation::new("bob", 100, "uxyz"),
+        Delegation::new("charlie", 200, "uxyz"),
+    ]);
+    // bob has the smallest delegation but is jailed.
+    deps.querier.set_bonded_validators(&["alice", "charlie"]);
+    deps.querier.set_bank_balances(&[Coin::new(50, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::ReinvestIdle {
+            amount: None,
+        })
+        .unwrap();
+    assert_eq!(res.messages[0].msg, Delegation::new("charlie", 50, "uxyz").to_cosmos_msg());
+}
+
+#[test]
+fn first_bond_does_not_lock_stray_native_before_it_is_swept() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[]);
+    deps.querier.set_cw20_total_supply("steak_token", 0);
+    // 5000 was sent directly to the hub before this 2000 deposit arrived.
+    deps.querier.set_bank_balances(&[Coin::new(7000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(2000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+
+    let bonded = res.events.iter().find(|event| event.ty == "steakhub/bonded").unwrap();
+    let attr = |key: &str| {
+        bonded.attributes.iter().find(|attr| attr.key == key).map(|attr| attr.value.as_str())
+    };
+    // The idle 5000 is not part of the first mint. It will receive proportional dead shares only
+    // if ReinvestIdle delegates it, preventing the same backing from being locked twice.
+    assert_eq!(attr("usteak_minted"), Some("1000"));
+    assert_eq!(attr("dead_shares"), Some("1000"));
+    assert_eq!(DEAD_SHARES.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
+}
+
+#[test]
+fn bonds_while_the_reserve_is_pending_still_price_in_recorded_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(100, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(100 + 1090, "uxyz")]);
+    NATIVE_RESERVED.remove(deps.as_mut().storage);
+
+    // Nothing is bondable while the reserve is pending, but the 100 recorded (90 after fee) still
+    // belongs to existing holders: 1090 buys 1000 shares, as it would afterwards.
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1090, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let minted = bonded.attributes.iter().find(|a| a.key == "usteak_minted").unwrap();
+    assert_eq!(minted.value, "1000");
+}
+
+#[test]
+fn an_unparsable_coin_received_event_is_skipped_not_fatal() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res = reply(deps.as_mut(), mock_env(), Reply {
+        id: REPLY_REGISTER_RECEIVED_COINS,
+        result: cosmwasm_std::SubMsgResult::Ok(SubMsgResponse {
+            events: vec![
+                Event::new("coin_received").add_attribute("receiver", MOCK_CONTRACT_ADDR),
+                Event::new("coin_received")
+                    .add_attribute("receiver", MOCK_CONTRACT_ADDR)
+                    .add_attribute("amount", "12uxyz"),
+            ],
+            data: None,
+        }),
+    })
+    .unwrap();
+    assert!(res.attributes.iter().any(|a| a.key == "unparsed_coin_received" && a.value == "1"));
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        12, "uxyz"
+    )]);
+}
+
+#[test]
+fn a_full_fee_reinvest_sends_the_fee_without_a_zero_delegation() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.fee_rate.save(deps.as_mut().storage, &Decimal::one()).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(300, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(300, "uxyz")]);
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::Reinvest {}),
+    )
+    .unwrap();
+
+    assert_eq!(res.messages, vec![SubMsg::new(CosmosMsg::Bank(BankMsg::Send {
+        to_address: "the_fee_man".into(),
+        amount: vec![Coin::new(300, "uxyz")],
+    }))]);
+    assert!(state.unlocked_coins.load(deps.as_ref().storage).unwrap().is_empty());
+    let harvested = res.events.iter().find(|event| event.ty == "steakhub/harvested").unwrap();
+    assert!(
+        harvested.attributes.iter().any(|attr| { attr.key == "denom_bonded" && attr.value == "0" })
+    );
+}
+
+#[test]
+fn bonding_rejects_a_deposit_that_would_mint_zero_shares() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[Delegation::new("alice", 1, "uxyz")]);
+    deps.querier.set_cw20_total_supply("steak_token", 1);
+    // The current holder has one delegated unit and two recorded reward units (the 10% fee on 2
+    // rounds to 0), so the backing is 3. A one-unit deposit would mint floor(1 * 1 / 3) = 0 and
+    // must not be accepted. (Idle native no longer counts in pricing, so recorded rewards are
+    // used to reach a zero mint.)
+    deps.querier.set_bank_balances(&[Coin::new(2 + 1, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(2, "uxyz")]).unwrap();
+
+    let err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_2", &[Coin::new(1, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(err, StdError::generic_err("bond amount is too small to mint derivative tokens"));
+}
+
+#[test]
+fn first_bond_after_zero_supply_locks_the_leftover_backing_in_dead_shares() {
+    let mut deps = setup_test();
+    let state = State::default();
+    // Every holder unbonded, but 5000 stays delegated (donations, rounding).
+    deps.querier.set_staking_delegations(&[Delegation::new("alice", 5000, "uxyz")]);
+    deps.querier.set_cw20_total_supply("steak_token", 0);
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    // The bonder gets 1000 shares for 1000; the 5000 left over is locked behind 5000 dead shares,
+    // so redeeming 1000 of 6000 shares returns 1000 of 6000, not the leftover too.
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let attr = |key: &str| {
+        bonded.attributes.iter().find(|a| a.key == key).map(|a| a.value.clone()).unwrap()
+    };
+    assert_eq!(attr("usteak_minted"), "1000");
+    assert_eq!(attr("dead_shares"), "5000");
+    assert_eq!(DEAD_SHARES.load(deps.as_ref().storage).unwrap(), Uint128::new(5000));
+    // The bonder's 1000, plus 5000 dead shares minted to the hub itself.
+    assert_eq!(
+        res.messages.last().unwrap().msg,
+        CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: "steak_token".to_string(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Mint {
+                recipient: MOCK_CONTRACT_ADDR.to_string(),
+                amount: Uint128::new(5000),
+            })
+            .unwrap(),
+            funds: vec![],
+        })
+    );
+}
+
+#[test]
+fn computing_the_first_mint() {
+    use crate::math::{MIN_DEAD_SHARES, compute_first_mint};
+    // Nothing left: the minimum is locked, and its unbacked part comes out of the bonder's mint, so
+    // 2000 shares (1000 + 1000 dead) stand for exactly the 2000 deposited.
+    assert_eq!(
+        compute_first_mint(Uint128::new(2000), Uint128::zero()).unwrap(),
+        (Uint128::new(2000 - MIN_DEAD_SHARES), Uint128::new(MIN_DEAD_SHARES))
+    );
+    // A deposit that cannot cover the unbacked minimum is refused.
+    assert_eq!(
+        compute_first_mint(Uint128::new(1000), Uint128::zero()).unwrap_err(),
+        StdError::generic_err("the first bond into an empty hub must exceed 1000 base units")
+    );
+    // Leftover backing above the minimum: locked 1:1, the bonder pays nothing for it.
+    assert_eq!(
+        compute_first_mint(Uint128::new(1000), Uint128::new(5000)).unwrap(),
+        (Uint128::new(1000), Uint128::new(5000))
+    );
+    // Partly covered: 400 left, so 600 of the minimum is unbacked.
+    assert_eq!(
+        compute_first_mint(Uint128::new(1000), Uint128::new(400)).unwrap(),
+        (Uint128::new(400), Uint128::new(1000))
+    );
+}
+
+#[test]
+fn a_batch_without_a_chain_reported_end_is_never_idle() {
+    let mut deps = setup_test();
+    let state = State::default();
+    // A batch submitted before this version: its end is only the configured estimate, so its
+    // 1000 may already be here (the chain unbonds faster than configured).
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(1000),
+        amount_unclaimed: Uint128::new(1000),
+        est_unbond_end_time: u64::MAX,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let idle: IdleFundsResponse = query_helper(deps.as_ref(), QueryMsg::IdleFunds {});
+    assert_eq!(idle.owed_to_batches, Uint128::new(1000));
+    assert_eq!(idle.idle, Uint128::zero());
+}
+
+#[test]
+fn recorded_rewards_count_in_bond_pricing_while_batches_are_owed_the_balance() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 400, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    // 100 recorded rewards in a balance a matured, unpaid batch is owed more than.
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(5000),
+        amount_unclaimed: Uint128::new(5000),
+        est_unbond_end_time: 100,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(100, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(100 + 1090, "uxyz")]);
+
+    // They still belong to existing holders: 1090 buys 1000 shares (backing 1000 + 90 after fee).
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1090, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let minted = bonded.attributes.iter().find(|a| a.key == "usteak_minted").unwrap();
+    assert_eq!(minted.value, "1000");
+}
+
+#[test]
+fn an_in_flight_legacy_batch_does_not_stop_harvest_compounding() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 100, "uxyz"),
+        Delegation::new("bob", 200, "uxyz"),
+    ]);
+    // charlie (bonded, no delegation yet) is the smallest. A batch submitted before the upgrade,
+    // still unbonding (no chain-reported end): its 5000 is not here yet. Recorded rewards (50)
+    // are, and can be bonded.
+    let batch = Batch {
+        id: 1,
+        reconciled: false,
+        total_shares: Uint128::new(5000),
+        amount_unclaimed: Uint128::new(5000),
+        est_unbond_end_time: u64::MAX,
+    };
+    state.previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(50, "uxyz")]).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(50, "uxyz")]);
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::ReinvestIfNeeded {
+            exclude: vec![],
+        }),
+    )
+    .unwrap();
+    assert_eq!(res.messages[0].msg, Delegation::new("charlie", 45, "uxyz").to_cosmos_msg());
+    // ...while for sweeping untracked native the same batch still counts as possibly paid.
+    let idle: IdleFundsResponse = query_helper(deps.as_ref(), QueryMsg::IdleFunds {});
+    assert_eq!(idle.owed_to_batches, Uint128::new(5000));
+}
+
+#[test]
+fn worthless_dead_shares_are_burned_so_bonding_can_restart() {
+    let mut deps = setup_test();
+    let state = State::default();
+    // Everyone left; the dead shares' stake was then slashed away: supply is dead shares only and
+    // nothing tracked backs them.
+    deps.querier.set_staking_delegations(&[]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000);
+    DEAD_SHARES.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
+    deps.querier.set_bank_balances(&[Coin::new(2000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(2000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    let bonded = res.events.iter().find(|e| e.ty == "steakhub/bonded").unwrap();
+    let attr = |key: &str| {
+        bonded.attributes.iter().find(|a| a.key == key).map(|a| a.value.clone()).unwrap()
+    };
+    assert_eq!(attr("usteak_minted"), "1000");
+    assert_eq!(attr("dead_shares"), "1000");
+    assert_eq!(DEAD_SHARES.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
+    // The 1000 worthless dead shares are burned before minting.
+    assert_eq!(
+        res.messages[1].msg,
+        CosmosMsg::Wasm(WasmMsg::Execute {
+            contract_addr: "steak_token".to_string(),
+            msg: to_json_binary(&Cw20ExecuteMsg::Burn {
+                amount: Uint128::new(1000),
+            })
+            .unwrap(),
+            funds: vec![],
+        })
+    );
+}
+
+#[test]
+fn a_partly_unparsable_coin_received_amount_still_records_the_native() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+
+    reply(deps.as_mut(), mock_env(), Reply {
+        id: REPLY_REGISTER_RECEIVED_COINS,
+        result: cosmwasm_std::SubMsgResult::Ok(SubMsgResponse {
+            events: vec![
+                Event::new("coin_received")
+                    .add_attribute("receiver", MOCK_CONTRACT_ADDR)
+                    .add_attribute("amount", "12uxyz,3"),
+            ],
+            data: None,
+        }),
+    })
+    .unwrap();
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        12, "uxyz"
+    )]);
+}
+
+#[test]
+fn reinvest_idle_refuses_attached_funds() {
+    let mut deps = setup_test();
+    // Attached native would count as idle and be swept (and locked) with it.
+    let err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("larry", &[Coin::new(1000, "uxyz")]),
+        ExecuteMsg::ReinvestIdle {
+            amount: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("ReinvestIdle does not accept funds"));
+}
+
+#[test]
+fn bonding_and_reinvesting_skip_validators_that_are_not_bonded() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 300, "uxyz"),
+        Delegation::new("bob", 100, "uxyz"),
+        Delegation::new("charlie", 200, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 600);
+    // bob has the smallest delegation but is jailed (not in the chain's bonded set).
+    deps.querier.set_bonded_validators(&["alice", "charlie"]);
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.messages[0].msg, Delegation::new("charlie", 1000, "uxyz").to_cosmos_msg());
+
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(100, "uxyz")]).unwrap();
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::Callback(CallbackMsg::Reinvest {}),
+    )
+    .unwrap();
+    assert_eq!(res.messages[0].msg, Delegation::new("charlie", 90, "uxyz").to_cosmos_msg());
+}
+
+#[test]
+fn rebalancing_is_owner_only_drains_unbonded_and_isolates_moves() {
+    let mut deps = setup_test();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 100, "uxyz"),
+        Delegation::new("bob", 300, "uxyz"),
+        Delegation::new("charlie", 200, "uxyz"),
+    ]);
+    deps.querier.set_bonded_validators(&["alice", "bob"]);
+
+    let err = execute(deps.as_mut(), mock_env(), mock_info("jake", &[]), ExecuteMsg::Rebalance {
+        minimum: Uint128::zero(),
+    })
+    .unwrap_err();
+    assert_eq!(err, StdError::generic_err("unauthorized: sender is not owner"));
+
+    // charlie is active but not bonded: drained. Targets alice and bob get 300 each.
+    let res = execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::Rebalance {
+        minimum: Uint128::zero(),
+    })
+    .unwrap();
+    assert_eq!(res.messages, vec![SubMsg {
+        id: REPLY_REDELEGATE_INACTIVE_BASE,
+        msg: Redelegation::new("charlie", "alice", 200, "uxyz").to_cosmos_msg(),
+        gas_limit: None,
+        reply_on: ReplyOn::Always,
+    }]);
+    assert!(res.events.iter().any(|e| e.ty == "steakhub/redelegation_planned"));
+}
+
+#[test]
+fn removing_validator_redelegates_only_to_bonded_active_validators() {
+    let mut deps = setup_test();
+    deps.querier.set_bonded_validators(&["alice", "bob", "charlie"]);
+    execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::PauseValidator {
+        validator: "bob".to_string(),
+    })
+    .unwrap();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 100, "uxyz"),
+        Delegation::new("bob", 100, "uxyz"),
+        Delegation::new("charlie", 300, "uxyz"),
+    ]);
+
+    // bob is paused, so all of charlie's stake goes to alice.
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::RemoveValidator {
+            validator: "charlie".to_string(),
+        })
+        .unwrap();
+    assert_eq!(res.messages.len(), 1);
+    assert_eq!(
+        res.messages[0].msg,
+        Redelegation::new("charlie", "alice", 300, "uxyz").to_cosmos_msg()
+    );
+}
+
+#[test]
+fn staking_operations_fail_closed_when_no_active_validator_is_bonded() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 300, "uxyz"),
+        Delegation::new("bob", 100, "uxyz"),
+        Delegation::new("charlie", 200, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 600);
+    deps.querier.set_bonded_validators(&[]);
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+    let expected = StdError::generic_err("cannot send stake without a bonded active validator");
+
+    let bond_err = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(bond_err, expected);
+
+    let idle_err =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::ReinvestIdle {
+            amount: Some(Uint128::new(1)),
+        })
+        .unwrap_err();
+    assert_eq!(idle_err, expected);
+
+    let rebalance_err =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::Rebalance {
+            minimum: Uint128::zero(),
+        })
+        .unwrap_err();
+    assert_eq!(rebalance_err, expected);
+
+    // Use fresh state because unit-test storage does not model transaction rollback after the
+    // removal mutates the validator sets and then discovers there is no safe destination.
+    let mut remove_deps = setup_test();
+    remove_deps.querier.set_bonded_validators(&[]);
+    // charlie holds stake that would need a destination.
+    remove_deps.querier.set_staking_delegations(&[Delegation::new("charlie", 200, "uxyz")]);
+    let remove_err = execute(
+        remove_deps.as_mut(),
+        mock_env(),
+        mock_info("larry", &[]),
+        ExecuteMsg::RemoveValidator {
+            validator: "charlie".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(remove_err, expected);
+}
+
+#[test]
+fn removing_a_validator_without_stake_needs_no_bonded_destination() {
+    let mut deps = setup_test();
+    // Nothing bonded on chain, and charlie holds nothing: there is nothing to move, so the
+    // removal goes through.
+    deps.querier.set_bonded_validators(&[]);
+    deps.querier.set_staking_delegations(&[]);
+    let res =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::RemoveValidator {
+            validator: "charlie".to_string(),
+        })
+        .unwrap();
+    assert!(res.messages.is_empty());
+}
+
+#[test]
+fn returned_dust_is_recorded_as_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(5, "uxyz")]).unwrap();
+    state
+        .dust_collector
+        .save(deps.as_mut().storage, &Some(Addr::unchecked("dust_collector")))
+        .unwrap();
+
+    // Native dust handed back is recorded for the next harvest (not left as idle balance, which a
+    // sweep would lock); other denoms are not.
+    execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("dust_collector", &[Coin::new(77, "uxyz"), Coin::new(3, "uother")]),
+        ExecuteMsg::ReturnDenom {},
+    )
+    .unwrap();
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        82, "uxyz"
+    )]);
 }
