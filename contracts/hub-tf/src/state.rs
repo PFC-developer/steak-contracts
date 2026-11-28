@@ -33,7 +33,12 @@ pub(crate) const DEAD_SHARES: Item<Uint128> = Item::new("dead_shares_001");
 /// capture. Included in `DEAD_SHARES` until burned.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SweptShareRelease {
+    /// Shares that have not yet been burned.
     pub locked: Uint128,
+    /// Shares already burned from this schedule. Keeping this cumulative baseline makes release
+    /// independent of how often transactions touch the schedule.
+    #[serde(default)]
+    pub released: Uint128,
     pub start: u64,
     pub end: u64,
 }

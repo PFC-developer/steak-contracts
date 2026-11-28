@@ -4512,6 +4512,7 @@ fn swept_shares_are_released_to_holders_gradually() {
         crate::state::SWEPT_SHARE_RELEASE.load(deps.as_ref().storage).unwrap(),
         crate::state::SweptShareRelease {
             locked: Uint128::new(2000),
+            released: Uint128::zero(),
             start: t0,
             end: t0 + period,
         }
@@ -4554,7 +4555,8 @@ fn swept_shares_are_released_to_holders_gradually() {
         crate::state::SWEPT_SHARE_RELEASE.load(deps.as_ref().storage).unwrap(),
         crate::state::SweptShareRelease {
             locked: Uint128::new(1000),
-            start: t0 + period / 2,
+            released: Uint128::new(1000),
+            start: t0,
             end: t0 + period,
         }
     );
@@ -4572,6 +4574,70 @@ fn swept_shares_are_released_to_holders_gradually() {
     )
     .unwrap();
     assert_eq!(res.exchange_rate, Decimal::from_ratio(4000u128, 4250u128));
+}
+
+#[test]
+fn releasing_shares_does_not_reset_the_straight_line_baseline() {
+    let mut deps = setup_test();
+    let state = State::default();
+    let t0 = mock_env().block.time.seconds();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 1, "uxyz"),
+        Delegation::new("bob", 1, "uxyz"),
+        Delegation::new("charlie", 1, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 6);
+    deps.querier.set_bank_balances(&[Coin::new(3, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+    DEAD_SHARES.save(deps.as_mut().storage, &Uint128::new(3)).unwrap();
+    crate::state::SWEPT_SHARE_RELEASE
+        .save(deps.as_mut().storage, &crate::state::SweptShareRelease {
+            locked: Uint128::new(3),
+            released: Uint128::zero(),
+            start: t0,
+            end: t0 + 6,
+        })
+        .unwrap();
+
+    // Halfway through, the first interaction releases one of the three shares.
+    let res = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(t0 + 3),
+        mock_info("user_1", &[Coin::new(3, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    assert!(res.messages.iter().any(|m| {
+        m.msg
+            == CosmosMsg::Wasm(WasmMsg::Execute {
+                contract_addr: "steak_token".to_string(),
+                msg: to_json_binary(&Cw20ExecuteMsg::Burn {
+                    amount: Uint128::new(1),
+                })
+                .unwrap(),
+                funds: vec![],
+            })
+    }));
+
+    // At four-sixths, two shares must be cumulatively vested. The prior implementation reset
+    // `start` at the first burn and reported zero due here, so transaction frequency could delay
+    // the release.
+    assert_eq!(
+        crate::execute::swept_shares_due(deps.as_ref().storage, t0 + 4).unwrap(),
+        Uint128::new(1)
+    );
+    assert_eq!(
+        crate::state::SWEPT_SHARE_RELEASE.load(deps.as_ref().storage).unwrap(),
+        crate::state::SweptShareRelease {
+            locked: Uint128::new(2),
+            released: Uint128::new(1),
+            start: t0,
+            end: t0 + 6,
+        }
+    );
 }
 
 #[test]
@@ -4614,6 +4680,62 @@ fn an_idle_release_period_of_zero_credits_a_sweep_at_once() {
 }
 
 #[test]
+fn a_zero_period_next_sweep_releases_the_existing_schedule() {
+    let mut deps = setup_test();
+    let state = State::default();
+    let t0 = mock_env().block.time.seconds();
+    let period = crate::state::DEFAULT_IDLE_RELEASE_PERIOD;
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 800, "uxyz"),
+        Delegation::new("bob", 2600, "uxyz"),
+        Delegation::new("charlie", 600, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 4000);
+    deps.querier.set_bank_balances(&[Coin::new(1000, "uxyz")]);
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![]).unwrap();
+    DEAD_SHARES.save(deps.as_mut().storage, &Uint128::new(2000)).unwrap();
+    crate::state::SWEPT_SHARE_RELEASE
+        .save(deps.as_mut().storage, &crate::state::SweptShareRelease {
+            locked: Uint128::new(2000),
+            released: Uint128::zero(),
+            start: t0,
+            end: t0 + period,
+        })
+        .unwrap();
+
+    execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::SetIdleReleasePeriod {
+        period: 0,
+    })
+    .unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(t0 + period / 4),
+        mock_info("larry", &[]),
+        ExecuteMsg::ReinvestIdle {
+            amount: None,
+        },
+    )
+    .unwrap();
+
+    let event = res.events.iter().find(|e| e.ty == "steakhub/reinvested_idle").unwrap();
+    assert!(event.attributes.iter().any(|a| a.key == "released_shares" && a.value == "2000"));
+    assert!(res.messages.iter().any(|m| {
+        m.msg
+            == CosmosMsg::Wasm(WasmMsg::Execute {
+                contract_addr: "steak_token".to_string(),
+                msg: to_json_binary(&Cw20ExecuteMsg::Burn {
+                    amount: Uint128::new(2000),
+                })
+                .unwrap(),
+                funds: vec![],
+            })
+    }));
+    assert_eq!(DEAD_SHARES.load(deps.as_ref().storage).unwrap(), Uint128::zero());
+    assert!(crate::state::SWEPT_SHARE_RELEASE.may_load(deps.as_ref().storage).unwrap().is_none());
+}
+
+#[test]
 fn submitting_a_batch_releases_due_swept_shares_first() {
     let mut deps = setup_test();
     let state = State::default();
@@ -4629,6 +4751,7 @@ fn submitting_a_batch_releases_due_swept_shares_first() {
     crate::state::SWEPT_SHARE_RELEASE
         .save(deps.as_mut().storage, &crate::state::SweptShareRelease {
             locked: Uint128::new(1000),
+            released: Uint128::zero(),
             start: now - 100,
             end: now,
         })

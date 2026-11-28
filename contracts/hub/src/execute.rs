@@ -721,14 +721,16 @@ fn idle_native_with_deposit(
     })
 }
 
-fn swept_due_at(release: &SweptShareRelease, now: u64) -> Uint128 {
+fn swept_due_at(release: &SweptShareRelease, now: u64) -> StdResult<Uint128> {
     if now >= release.end {
-        return release.locked;
+        return Ok(release.locked);
     }
     if now <= release.start {
-        return Uint128::zero();
+        return Ok(Uint128::zero());
     }
-    release.locked.multiply_ratio(now - release.start, release.end - release.start)
+    let total = release.locked.checked_add(release.released)?;
+    let vested = total.multiply_ratio(now - release.start, release.end - release.start);
+    Ok(vested.saturating_sub(release.released))
 }
 
 /// Swept shares due for release by `now`, without releasing them (see `SweptShareRelease`).
@@ -736,7 +738,10 @@ pub(crate) fn swept_shares_due(
     storage: &dyn cosmwasm_std::Storage,
     now: u64,
 ) -> StdResult<Uint128> {
-    Ok(SWEPT_SHARE_RELEASE.may_load(storage)?.map_or(Uint128::zero(), |r| swept_due_at(&r, now)))
+    match SWEPT_SHARE_RELEASE.may_load(storage)? {
+        Some(release) => swept_due_at(&release, now),
+        None => Ok(Uint128::zero()),
+    }
 }
 
 /// Release the swept shares due by `now`: drop them from the schedule and from `DEAD_SHARES`.
@@ -748,12 +753,12 @@ fn release_swept_shares(storage: &mut dyn cosmwasm_std::Storage, now: u64) -> St
         Some(release) => release,
         None => return Ok(Uint128::zero()),
     };
-    let due = swept_due_at(&release, now);
+    let due = swept_due_at(&release, now)?;
     if due.is_zero() {
         return Ok(due);
     }
     release.locked = release.locked.checked_sub(due)?;
-    release.start = now.min(release.end);
+    release.released = release.released.checked_add(due)?;
     if release.locked.is_zero() {
         SWEPT_SHARE_RELEASE.remove(storage);
     } else {
@@ -779,6 +784,7 @@ fn lock_swept_shares(
     let end = now.saturating_add(period);
     SWEPT_SHARE_RELEASE.save(storage, &SweptShareRelease {
         locked,
+        released: Uint128::zero(),
         start: now,
         end,
     })?;
@@ -836,8 +842,16 @@ pub fn reinvest_idle(
     let all_delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
     let steak_token = state.steak_token.load(deps.storage)?;
     let now = env.block.time.seconds();
-    // Release what earlier sweeps have due first, so this one is priced against the current supply.
-    let released = release_swept_shares(deps.storage, now)?;
+    let period = IDLE_RELEASE_PERIOD.may_load(deps.storage)?.unwrap_or(DEFAULT_IDLE_RELEASE_PERIOD);
+    // Release what earlier sweeps have due first, so this one is priced against the current
+    // supply. A zero period takes effect from this sweep: the still-locked shares join its
+    // immediate release instead of staying on their old schedule.
+    let release_time = if period == 0 {
+        u64::MAX
+    } else {
+        now
+    };
+    let released = release_swept_shares(deps.storage, release_time)?;
     let share_supply =
         query_cw20_total_supply(&deps.querier, &steak_token)?.checked_sub(released)?;
     let pending =
@@ -845,7 +859,6 @@ pub fn reinvest_idle(
     let tracked_backing = Uint128::new(total_delegated(&all_delegations)?).checked_add(pending)?;
     // Lock proportional shares so the sweep does not move the rate now; they are released to
     // holders over `IDLE_RELEASE_PERIOD`. A period of 0 credits the sweep to holders at once.
-    let period = IDLE_RELEASE_PERIOD.may_load(deps.storage)?.unwrap_or(DEFAULT_IDLE_RELEASE_PERIOD);
     let dead_shares = if period == 0 {
         Uint128::zero()
     } else {
