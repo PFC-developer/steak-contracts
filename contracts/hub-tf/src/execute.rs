@@ -1873,23 +1873,7 @@ pub fn redelegate_inactive(
         .sum();
     let planned_total: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
 
-    let mut submsgs = Vec::with_capacity(new_redelegations.len());
-    let mut events = Vec::with_capacity(new_redelegations.len() + 1);
-    for (index, rd) in new_redelegations.iter().enumerate() {
-        submsgs.push(SubMsg {
-            id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
-            msg: rd.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: REDELEGATE_INACTIVE_REPLY_ON,
-        });
-        events.push(
-            Event::new("steakhub/redelegation_planned")
-                .add_attribute("index", index.to_string())
-                .add_attribute("validator_from", &rd.src)
-                .add_attribute("validator_to", &rd.dst)
-                .add_attribute("amount", rd.amount.to_string()),
-        );
-    }
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     events.push(
         Event::new("steakhub/redelegated_inactive")
             .add_attribute("redelegations", new_redelegations.len().to_string())

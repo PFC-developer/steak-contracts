@@ -1746,23 +1746,7 @@ pub fn redelegate_inactive(
         .sum();
     let planned_total: u128 = new_redelegations.iter().map(|rd| rd.amount).sum();
 
-    let mut submsgs = Vec::with_capacity(new_redelegations.len());
-    let mut events = Vec::with_capacity(new_redelegations.len() + 1);
-    for (index, rd) in new_redelegations.iter().enumerate() {
-        submsgs.push(SubMsg {
-            id: REPLY_REDELEGATE_INACTIVE_BASE + index as u64,
-            msg: rd.to_cosmos_msg(),
-            gas_limit: None,
-            reply_on: REDELEGATE_INACTIVE_REPLY_ON,
-        });
-        events.push(
-            Event::new("steakhub/redelegation_planned")
-                .add_attribute("index", index.to_string())
-                .add_attribute("validator_from", &rd.src)
-                .add_attribute("validator_to", &rd.dst)
-                .add_attribute("amount", rd.amount.to_string()),
-        );
-    }
+    let (submsgs, mut events) = isolated_redelegations(&new_redelegations);
     events.push(
         Event::new("steakhub/redelegated_inactive")
             .add_attribute("redelegations", new_redelegations.len().to_string())
@@ -2067,14 +2051,31 @@ pub fn set_base_denom(deps: DepsMut, sender: Addr, new_denom: String) -> StdResu
     Ok(Response::new().add_event(event).add_attribute("action", "steakhub/set_base_denom"))
 }
 
-pub fn return_denom(deps: DepsMut, _env: Env, _funds: Vec<Coin>) -> StdResult<Response> {
+/// The dust collector hands back swapped reward dust. Record the native part as rewards so the
+/// next harvest reinvests it for holders, as hub-tf does; left unrecorded it would sit as idle
+/// balance, and sweeping idle (`ReinvestIdle`) locks it instead of crediting holders.
+pub fn return_denom(deps: DepsMut, _env: Env, funds: Vec<Coin>) -> StdResult<Response> {
     let state = State::default();
 
-    if let Some(_dust_addr) = state.dust_collector.load(deps.storage)? {
-        Ok(Response::new().add_attribute("dust", "returned"))
-    } else {
-        Err(StdError::generic_err("No dust collector set"))
+    if state.dust_collector.load(deps.storage)?.is_none() {
+        return Err(StdError::generic_err("No dust collector set"));
     }
+    let denom = state.denom.load(deps.storage)?;
+    let returned: Uint128 = funds.iter().filter(|c| c.denom == denom).map(|c| c.amount).sum();
+    if !returned.is_zero() {
+        state.unlocked_coins.update(deps.storage, |coins| -> StdResult<_> {
+            let mut coins = Coins(coins);
+            coins.add(&Coin::new(returned.u128(), &denom))?;
+            Ok(coins.0)
+        })?;
+    }
+    Ok(Response::new()
+        .add_event(
+            Event::new("steakhub/dust_returned")
+                .add_attribute("denom", &denom)
+                .add_attribute("recorded", returned),
+        )
+        .add_attribute("dust", "returned"))
 }
 
 pub fn redelegate(

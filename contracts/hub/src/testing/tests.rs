@@ -4172,3 +4172,27 @@ fn removing_a_validator_without_stake_needs_no_bonded_destination() {
         .unwrap();
     assert!(res.messages.is_empty());
 }
+
+#[test]
+fn returned_dust_is_recorded_as_rewards() {
+    let mut deps = setup_test();
+    let state = State::default();
+    state.unlocked_coins.save(deps.as_mut().storage, &vec![Coin::new(5, "uxyz")]).unwrap();
+    state
+        .dust_collector
+        .save(deps.as_mut().storage, &Some(Addr::unchecked("dust_collector")))
+        .unwrap();
+
+    // Native dust handed back is recorded for the next harvest (not left as idle balance, which a
+    // sweep would lock); other denoms are not.
+    execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("dust_collector", &[Coin::new(77, "uxyz"), Coin::new(3, "uother")]),
+        ExecuteMsg::ReturnDenom {},
+    )
+    .unwrap();
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        82, "uxyz"
+    )]);
+}
