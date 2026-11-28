@@ -131,6 +131,27 @@ fn active_validator_list(storage: &dyn cosmwasm_std::Storage) -> StdResult<Vec<S
     VALIDATORS_ACTIVE.items(storage, None, None, Order::Ascending).collect()
 }
 
+fn record_nomint_as_unlocked(
+    storage: &mut dyn cosmwasm_std::Storage,
+    receiver: Addr,
+    denom: &str,
+    amount: Uint128,
+) -> StdResult<Response> {
+    State::default().unlocked_coins.update(storage, |coins| -> StdResult<_> {
+        let mut coins = Coins(coins);
+        coins.add(&Coin::new(amount.u128(), denom))?;
+        Ok(coins.0)
+    })?;
+    Ok(Response::new()
+        .add_event(
+            Event::new("steakhub/bonded-nomint-recorded")
+                .add_attribute("from", receiver)
+                .add_attribute("denom", denom)
+                .add_attribute("amount", amount),
+        )
+        .add_attribute("action", "steakhub/bond-nomint"))
+}
+
 fn mint_steak_msg(
     token_factory_type: &TokenFactoryType,
     contract: &Addr,
@@ -187,8 +208,8 @@ fn mint_steak_msg(
 ///
 /// To save gas for users, now we simply delegate all deposited Luna to the validator with the
 /// smallest amount of delegation. If delegations become severely unbalance as a result of this
-/// (e.g. when a single user makes a very big deposit), anyone can invoke `ExecuteMsg::Rebalance`
-/// to balance the delegations.
+/// (e.g. when a single user makes a very big deposit), the owner can invoke
+/// `ExecuteMsg::Rebalance` to balance the delegations.
 pub fn bond(
     deps: DepsMut,
     env: Env,
@@ -208,6 +229,9 @@ pub fn bond(
         validators.push(v?);
     }
     if validators.is_empty() {
+        if !mint_steak {
+            return record_nomint_as_unlocked(deps.storage, receiver, &denom, amount_to_bond);
+        }
         return Err(StdError::generic_err("cannot bond without an active validator"));
     }
 
@@ -222,19 +246,7 @@ pub fn bond(
         // bonded validator to stake it on, record it as rewards for the next harvest instead of
         // reverting the dust return.
         Err(_) if !mint_steak => {
-            state.unlocked_coins.update(deps.storage, |coins| -> StdResult<_> {
-                let mut coins = Coins(coins);
-                coins.add(&Coin::new(amount_to_bond.u128(), &denom))?;
-                Ok(coins.0)
-            })?;
-            return Ok(Response::new()
-                .add_event(
-                    Event::new("steakhub/bonded-nomint-recorded")
-                        .add_attribute("from", receiver)
-                        .add_attribute("denom", &denom)
-                        .add_attribute("amount", amount_to_bond),
-                )
-                .add_attribute("action", "steakhub/bond-nomint"));
+            return record_nomint_as_unlocked(deps.storage, receiver, &denom, amount_to_bond);
         },
         Err(err) => return Err(err),
     };

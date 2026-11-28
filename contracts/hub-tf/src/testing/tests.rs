@@ -4109,4 +4109,24 @@ fn returned_dust_is_recorded_when_no_validator_is_bonded() {
     assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
         77, "uxyz"
     )]);
+
+    // A full operational pause is the same safe fallback: no active target exists at all, but
+    // returned dust still belongs in the recorded reward bucket rather than being rejected.
+    for validator in ["alice", "bob", "charlie"] {
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::PauseValidator {
+            validator: validator.to_string(),
+        })
+        .unwrap();
+    }
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("dust_collector", &[Coin::new(23, "uxyz")]),
+        ExecuteMsg::ReturnDenom {},
+    )
+    .unwrap();
+    assert!(res.messages.is_empty());
+    assert_eq!(state.unlocked_coins.load(deps.as_ref().storage).unwrap(), vec![Coin::new(
+        100, "uxyz"
+    )]);
 }

@@ -129,8 +129,8 @@ pub fn register_steak_token(deps: DepsMut, response: SubMsgResponse) -> StdResul
 ///
 /// To save gas for users, now we simply delegate all deposited Luna to the validator with the
 /// smallest amount of delegation. If delegations become severely unbalance as a result of this
-/// (e.g. when a single user makes a very big deposit), anyone can invoke `ExecuteMsg::Rebalance`
-/// to balance the delegations.
+/// (e.g. when a single user makes a very big deposit), the owner can invoke
+/// `ExecuteMsg::Rebalance` to balance the delegations.
 pub fn bond(
     deps: DepsMut,
     env: Env,
