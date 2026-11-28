@@ -1,6 +1,7 @@
 # changelog
 
 ## 3.0.22
+* idle swept by `ReinvestIdle` now reaches holders gradually: the shares the sweep locks (so the rate does not jump) are burned in a straight line over the idle release period (default 30 days, owner-set with the new `SetIdleReleasePeriod { period }`; 0 credits a sweep at once). Bond, `SubmitBatch` and `ReinvestIdle` burn what is due before pricing, the `State` query prices as if it were burned, and shares still locked when a new sweep runs are released with it over a fresh period
 * CW20 hub: `ReturnDenom` records the returned native dust as rewards for the next harvest, as hub-tf does, instead of leaving it as idle balance that a `ReinvestIdle` sweep would lock
 * `RemoveValidator` needs a bonded destination only when the removed validator holds stake, and sends its moves as isolated submessages (a refused move is skipped and reported; what stays on the removed validator can be moved with `RedelegateInactive`); hub-tf `ReturnDenom` with no bonded validator records the returned dust for the next harvest instead of reverting; `Rebalance` reports `amount_planned`
 * bond, `ReinvestIdle` and `RemoveValidator` only send stake to active validators the chain currently has bonded, and refuse cleanly when none is available, instead of falling back to the smallest delegation, which was often a slashed, jailed validator; `RemoveValidator` no longer redelegates onto paused validators

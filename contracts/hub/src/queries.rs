@@ -56,10 +56,13 @@ pub fn state(deps: Deps, env: Env) -> StdResult<StateResponse> {
     let delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
     let total_native: u128 = delegations.iter().map(|d| d.amount).sum();
 
-    let exchange_rate = if total_usteak.is_zero() {
+    // Swept shares that are due are burned by the next bond or batch; price as if already burned.
+    let priced_usteak = total_usteak
+        .checked_sub(crate::execute::swept_shares_due(deps.storage, env.block.time.seconds())?)?;
+    let exchange_rate = if priced_usteak.is_zero() {
         Decimal::one()
     } else {
-        Decimal::from_ratio(total_native, total_usteak)
+        Decimal::from_ratio(total_native, priced_usteak)
     };
 
     Ok(StateResponse {

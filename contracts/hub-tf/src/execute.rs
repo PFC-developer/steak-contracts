@@ -32,9 +32,10 @@ use crate::{
     },
     osmosis,
     state::{
-        CHAIN_REPORTED_END, DEAD_SHARES, NATIVE_RESERVED, RECONCILE_OBSERVED_HEIGHTS, RESERVE_INIT,
-        ReserveInit, SUBMITTED_BATCH, State, VALIDATORS, VALIDATORS_ACTIVE, previous_batches,
-        unbond_requests,
+        CHAIN_REPORTED_END, DEAD_SHARES, DEFAULT_IDLE_RELEASE_PERIOD, IDLE_RELEASE_PERIOD,
+        NATIVE_RESERVED, RECONCILE_OBSERVED_HEIGHTS, RESERVE_INIT, ReserveInit, SUBMITTED_BATCH,
+        SWEPT_SHARE_RELEASE, State, SweptShareRelease, VALIDATORS, VALIDATORS_ACTIVE,
+        previous_batches, unbond_requests,
     },
     token_factory,
 };
@@ -281,8 +282,10 @@ pub fn bond(
     };
 
     if mint_steak {
-        // Query the current supply of Steak and compute the amount to mint
-        //   let usteak_supply = steak_minted;
+        // Release swept shares that are due first, so this bond pays the current rate.
+        let released = release_swept_shares(deps.storage, env.block.time.seconds())?;
+        let steak_minted = steak_minted.checked_sub(released)?;
+        let dead_now = dead_now.checked_sub(released)?;
         let pending =
             pending_rewards_net(deps.as_ref(), &env, &delegations_all, &denom, amount_to_bond)?;
         // Only dead shares left and nothing tracked behind them (e.g. their stake was slashed
@@ -291,6 +294,7 @@ pub fn bond(
         let burn_dead = !dead_now.is_zero() && steak_minted <= dead_now && tracked.is_zero();
         let steak_minted = if burn_dead {
             DEAD_SHARES.save(deps.storage, &Uint128::zero())?;
+            SWEPT_SHARE_RELEASE.remove(deps.storage);
             steak_minted.checked_sub(dead_now)?
         } else {
             steak_minted
@@ -377,6 +381,14 @@ pub fn bond(
             .add_attribute("dead_shares", dead_shares);
 
         let mut steak_msgs = vec![];
+        if !released.is_zero() {
+            steak_msgs.push(burn_steak_msg(
+                &token_factory_type,
+                &env.contract.address,
+                state.steak_denom.load(deps.storage)?,
+                released,
+            ));
+        }
         if burn_dead {
             steak_msgs.push(burn_steak_msg(
                 &token_factory_type,
@@ -795,10 +807,90 @@ fn idle_native_with_deposit(
     })
 }
 
+fn swept_due_at(release: &SweptShareRelease, now: u64) -> Uint128 {
+    if now >= release.end {
+        return release.locked;
+    }
+    if now <= release.start {
+        return Uint128::zero();
+    }
+    release.locked.multiply_ratio(now - release.start, release.end - release.start)
+}
+
+/// Swept shares due for release by `now`, without releasing them (see `SweptShareRelease`).
+pub(crate) fn swept_shares_due(
+    storage: &dyn cosmwasm_std::Storage,
+    now: u64,
+) -> StdResult<Uint128> {
+    Ok(SWEPT_SHARE_RELEASE.may_load(storage)?.map_or(Uint128::zero(), |r| swept_due_at(&r, now)))
+}
+
+/// Release the swept shares due by `now`: drop them from the schedule and from `DEAD_SHARES`.
+/// Everything that prices shares calls this first, so nobody bonds or unbonds at a stale rate.
+/// Returns the amount released; the caller burns it from the hub in the same response;
+/// `steak_minted` is already reduced.
+fn release_swept_shares(storage: &mut dyn cosmwasm_std::Storage, now: u64) -> StdResult<Uint128> {
+    let mut release = match SWEPT_SHARE_RELEASE.may_load(storage)? {
+        Some(release) => release,
+        None => return Ok(Uint128::zero()),
+    };
+    let due = swept_due_at(&release, now);
+    if due.is_zero() {
+        return Ok(due);
+    }
+    release.locked = release.locked.checked_sub(due)?;
+    release.start = now.min(release.end);
+    if release.locked.is_zero() {
+        SWEPT_SHARE_RELEASE.remove(storage);
+    } else {
+        SWEPT_SHARE_RELEASE.save(storage, &release)?;
+    }
+    let dead = DEAD_SHARES.may_load(storage)?.unwrap_or_default();
+    DEAD_SHARES.save(storage, &dead.checked_sub(due)?)?;
+    let state = State::default();
+    let minted = state.steak_minted.load(storage)?;
+    state.steak_minted.save(storage, &minted.checked_sub(due)?)?;
+    Ok(due)
+}
+
+/// Add a sweep's shares to the release schedule. What is still locked from earlier sweeps joins
+/// them, and all of it is released over a fresh `IDLE_RELEASE_PERIOD` from `now`. Returns the end.
+fn lock_swept_shares(
+    storage: &mut dyn cosmwasm_std::Storage,
+    now: u64,
+    shares: Uint128,
+    period: u64,
+) -> StdResult<u64> {
+    let locked = SWEPT_SHARE_RELEASE
+        .may_load(storage)?
+        .map_or(Uint128::zero(), |r| r.locked)
+        .checked_add(shares)?;
+    let end = now.saturating_add(period);
+    SWEPT_SHARE_RELEASE.save(storage, &SweptShareRelease {
+        locked,
+        start: now,
+        end,
+    })?;
+    Ok(end)
+}
+
+/// Owner only. See `ExecuteMsg::SetIdleReleasePeriod`.
+pub fn set_idle_release_period(deps: DepsMut, sender: Addr, period: u64) -> StdResult<Response> {
+    let state = State::default();
+    state.assert_owner(deps.storage, &sender)?;
+    IDLE_RELEASE_PERIOD.save(deps.storage, &period)?;
+    Ok(Response::new()
+        .add_event(
+            Event::new("steakhub/set_idle_release_period")
+                .add_attribute("period", period.to_string()),
+        )
+        .add_attribute("action", "steakhub/set_idle_release_period"))
+}
+
 /// Owner only: delegate idle native (see `idle_native`) to the active validator with the smallest
 /// delegation. Proportional shares are locked in the hub so moving previously unpriced idle into
-/// delegated backing cannot raise the exchange rate. No fee is taken: idle funds are not all
-/// rewards.
+/// delegated backing does not raise the exchange rate in one step; they are released to holders
+/// gradually (see `SweptShareRelease`). No fee is taken: idle funds are not all rewards.
 pub fn reinvest_idle(
     deps: DepsMut,
     env: Env,
@@ -821,11 +913,21 @@ pub fn reinvest_idle(
     }
 
     let all_delegations = query_all_delegations(&deps.querier, &env.contract.address)?;
+    let now = env.block.time.seconds();
+    // Release what earlier sweeps have due first, so this one is priced against the current supply.
+    let released = release_swept_shares(deps.storage, now)?;
     let share_supply = state.steak_minted.load(deps.storage)?;
     let pending =
         pending_rewards_net(deps.as_ref(), &env, &all_delegations, &idle.denom, Uint128::zero())?;
     let tracked_backing = Uint128::new(total_delegated(&all_delegations)?).checked_add(pending)?;
-    let dead_shares = compute_idle_sweep_shares(share_supply, amount, tracked_backing)?;
+    // Lock proportional shares so the sweep does not move the rate now; they are released to
+    // holders over `IDLE_RELEASE_PERIOD`. A period of 0 credits the sweep to holders at once.
+    let period = IDLE_RELEASE_PERIOD.may_load(deps.storage)?.unwrap_or(DEFAULT_IDLE_RELEASE_PERIOD);
+    let dead_shares = if period == 0 {
+        Uint128::zero()
+    } else {
+        compute_idle_sweep_shares(share_supply, amount, tracked_backing)?
+    };
 
     let validators = active_validator_list(deps.storage)?;
     if validators.is_empty() {
@@ -844,17 +946,22 @@ pub fn reinvest_idle(
         let steak_denom = state.steak_denom.load(deps.storage)?;
         Some(mint_steak_msg(&token_factory_type, &env.contract.address, &steak_denom, dead_shares))
     };
-    if !dead_shares.is_zero() {
+    let release_end = if dead_shares.is_zero() {
+        now
+    } else {
         state.steak_minted.save(deps.storage, &share_supply.checked_add(dead_shares)?)?;
         let dead = DEAD_SHARES.may_load(deps.storage)?.unwrap_or_default();
         DEAD_SHARES.save(deps.storage, &dead.checked_add(dead_shares)?)?;
-    }
+        lock_swept_shares(deps.storage, now, dead_shares, period)?
+    };
 
     let event = Event::new("steakhub/reinvested_idle")
         .add_attribute("validator", &target)
         .add_attribute("amount", amount)
         .add_attribute("idle_before", idle.idle)
-        .add_attribute("dead_shares", dead_shares);
+        .add_attribute("dead_shares", dead_shares)
+        .add_attribute("released_shares", released)
+        .add_attribute("release_end", release_end.to_string());
 
     let mut response = Response::new().add_submessage(SubMsg::reply_on_success(
         Delegation::new(&target, amount.u128(), &idle.denom).to_cosmos_msg(),
@@ -862,6 +969,14 @@ pub fn reinvest_idle(
     ));
     if let Some(mint_msg) = mint_msg {
         response = response.add_message(mint_msg);
+    }
+    if !released.is_zero() {
+        response = response.add_message(burn_steak_msg(
+            &state.token_factory_type.load(deps.storage)?,
+            &env.contract.address,
+            state.steak_denom.load(deps.storage)?,
+            released,
+        ));
     }
 
     Ok(response.add_event(event).add_attribute("action", "steakhub/reinvest_idle"))
@@ -1204,6 +1319,9 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
     if let Some(response) = defer_if_unbonding_entries_full(deps.storage, &env)? {
         return Ok(response);
     }
+    // Release swept shares that are due first, so the batch is priced at the current rate.
+    let released = release_swept_shares(deps.storage, current_time)?;
+    let usteak_supply = usteak_supply.checked_sub(released)?;
     if usteak_supply.is_zero() || pending_batch.usteak_to_burn > usteak_supply {
         return Err(StdError::generic_err("unbond batch exceeds the derivative token supply"));
     }
@@ -1250,6 +1368,14 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
         .collect::<Vec<_>>();
 
     let mut msgs = vec![];
+    if !released.is_zero() {
+        msgs.push(burn_steak_msg(
+            &token_factory_type,
+            &env.contract.address,
+            steak_denom.clone(),
+            released,
+        ));
+    }
     if !pending_batch.usteak_to_burn.is_zero() {
         let burn_msg = burn_steak_msg(
             &token_factory_type,
