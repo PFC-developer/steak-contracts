@@ -16,6 +16,7 @@ use crate::{
     migrations::ConfigV100,
     queries,
     state::State,
+    withdrawals,
 };
 
 /// Contract name that is used for migration.
@@ -50,7 +51,20 @@ pub fn instantiate(
 }
 
 #[entry_point]
-pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
+pub fn execute(
+    mut deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> StdResult<Response> {
+    let response = dispatch(deps.branch(), env.clone(), info, msg)?;
+    // Replies to staking and distribution submessages carry no events on chain, so what each
+    // will withdraw is recorded now; see `withdrawals`.
+    withdrawals::plan(deps.storage, &deps.querier, &env.contract.address, &response)?;
+    Ok(response)
+}
+
+fn dispatch(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
     let api = deps.api;
     match msg {
         ExecuteMsg::Receive(cw20_msg) => receive(deps, env, info, cw20_msg),
@@ -237,9 +251,12 @@ fn is_redelegate_inactive_reply(id: u64) -> bool {
 pub fn reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     match reply.id {
         1 => execute::register_steak_token(deps, unwrap_reply(reply)?),
-        REPLY_REGISTER_RECEIVED_COINS => {
-            execute::register_received_coins(deps, env, unwrap_reply(reply)?.events)
-        },
+        REPLY_REGISTER_RECEIVED_COINS => execute::register_received_coins(
+            deps,
+            env,
+            unwrap_reply(reply)?.events,
+            REPLY_REGISTER_RECEIVED_COINS,
+        ),
         REPLY_SUBMIT_BATCH => Ok(execute::submit_batch_deferred(reply)),
         REPLY_UNDELEGATE => execute::register_undelegation(deps, env, reply),
         id if is_redelegate_inactive_reply(id) => {

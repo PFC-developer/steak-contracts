@@ -46,7 +46,7 @@ use crate::{
 // Test setup
 //--------------------------------------------------------------------------------------------------
 
-fn setup_test() -> OwnedDeps<MockStorage, MockApi, CustomQuerier> {
+pub(super) fn setup_test() -> OwnedDeps<MockStorage, MockApi, CustomQuerier> {
     let mut deps = mock_dependencies();
 
     let res = instantiate(

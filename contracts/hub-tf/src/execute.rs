@@ -21,7 +21,7 @@ use crate::{
     },
     helpers::{
         get_denom_balance, latest_unbond_completion, parse_received_fund, query_all_delegations,
-        query_delegation, query_delegations,
+        query_delegation, query_delegations, undelegate_completion,
     },
     injective, kujira,
     math::{
@@ -37,7 +37,7 @@ use crate::{
         SWEPT_SHARE_RELEASE, State, SweptShareRelease, VALIDATORS, VALIDATORS_ACTIVE,
         previous_batches, unbond_requests,
     },
-    token_factory,
+    token_factory, withdrawals,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -1001,10 +1001,29 @@ pub fn register_received_coins(
     deps: DepsMut,
     env: Env,
     mut events: Vec<Event>,
+    reply_id: u64,
 ) -> StdResult<Response> {
+    // On chain the reply carries no events, and what the message withdrew was planned when it was
+    // dispatched (see `withdrawals`). Events, where a caller does pass them, take precedence.
+    let planned = withdrawals::take(deps.storage, reply_id)?;
     events.retain(|event| event.ty == "coin_received");
     if events.is_empty() {
-        return Ok(Response::new());
+        if planned.is_empty() {
+            return Ok(Response::new());
+        }
+        let state = State::default();
+        let recorded = Coins(planned);
+        state.unlocked_coins.update(deps.storage, |coins| -> StdResult<_> {
+            let mut coins = Coins(coins);
+            coins.add_many(&recorded)?;
+            Ok(coins.0)
+        })?;
+        return Ok(Response::new()
+            .add_attribute("action", "steakhub/register_received_coins")
+            .add_attribute(
+                "withdrawn_rewards",
+                recorded.0.iter().map(Coin::to_string).collect::<Vec<_>>().join(","),
+            ));
     }
 
     // An event this cannot parse is skipped and counted rather than failing the reply, which
@@ -1163,12 +1182,16 @@ pub fn submit_batch_deferred(reply: cosmwasm_std::Reply) -> Response {
 /// chain's cannot make `Reconcile` write the batch down before its funds are paid (or keep them
 /// waiting longer than needed). If the chain reports no completion time, the estimate stays.
 pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
-    let events = match reply.result {
-        SubMsgResult::Ok(response) => response.events,
+    let (events, data) = match reply.result {
+        SubMsgResult::Ok(response) => (response.events, response.data),
         SubMsgResult::Err(err) => return Err(StdError::generic_err(err)),
     };
     let mut response = Response::new();
-    if let Some(completion) = latest_unbond_completion(&events) {
+    // On chain the reply has no events; the completion time comes from the message's response
+    // data, a `MsgUndelegateResponse`.
+    let completion = latest_unbond_completion(&events)
+        .or_else(|| data.as_ref().and_then(|data| undelegate_completion(data.as_slice())));
+    if let Some(completion) = completion {
         let (batch_id, seen) = SUBMITTED_BATCH.load(deps.storage)?;
         let completion = seen.map_or(completion, |seen| seen.max(completion));
         SUBMITTED_BATCH.save(deps.storage, &(batch_id, Some(completion)))?;
@@ -1186,7 +1209,7 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
         }
     }
     // Undelegating also withdraws the delegation's pending rewards; register them as usual.
-    let registered = register_received_coins(deps, env, events)?;
+    let registered = register_received_coins(deps, env, events, reply.id)?;
     Ok(response.add_attributes(registered.attributes))
 }
 
@@ -2192,8 +2215,12 @@ fn redelegation_skipped(id: u64, reason: String) -> Response {
 /// it, and its state changes are already reverted) is recorded so the operator knows to re-run.
 pub fn redelegate_inactive_reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     match reply.result {
-        SubMsgResult::Ok(response) => register_received_coins(deps, env, response.events),
-        SubMsgResult::Err(err) => Ok(redelegation_skipped(reply.id, err)),
+        SubMsgResult::Ok(response) => register_received_coins(deps, env, response.events, reply.id),
+        SubMsgResult::Err(err) => {
+            // The refused redelegation withdrew nothing.
+            withdrawals::take(deps.storage, reply.id)?;
+            Ok(redelegation_skipped(reply.id, err))
+        },
     }
 }
 

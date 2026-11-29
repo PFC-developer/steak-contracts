@@ -126,6 +126,74 @@ pub(crate) fn unwrap_reply(reply: cosmwasm_std::Reply) -> StdResult<cosmwasm_std
 /// `±hh:mm` offset), as the staking module writes an unbonding's `completion_time`, into Unix
 /// seconds. Fractional seconds round up, so the result is never earlier than the real time.
 /// Returns `None` for anything it does not understand.
+/// The unbonding completion time, in Unix seconds, from an encoded `MsgUndelegateResponse`: the
+/// data a reply to `StakingMsg::Undelegate` carries. `None` if it has none.
+pub(crate) fn undelegate_completion(data: &[u8]) -> Option<u64> {
+    // `MsgUndelegateResponse { completion_time: Timestamp = 1, amount: Coin = 2 }`, and
+    // `Timestamp { seconds: int64 = 1, nanos: int32 = 2 }`. A nonzero `nanos` rounds up, as
+    // `parse_rfc3339_seconds` does.
+    let timestamp = protobuf_field(data, 1)?;
+    let seconds = protobuf_varint(timestamp, 1).unwrap_or(0);
+    let nanos = protobuf_varint(timestamp, 2).unwrap_or(0);
+    if seconds == 0 {
+        return None;
+    }
+    Some(seconds + u64::from(nanos > 0))
+}
+
+fn read_varint(data: &[u8], mut i: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *data.get(i)?;
+        i += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some((value, i));
+        }
+    }
+    None
+}
+
+/// Walk a protobuf message, returning the value of `field` as raw bytes (length-delimited) or the
+/// varint (wire type 0), whichever `want_bytes` asks for.
+fn protobuf_walk(data: &[u8], field: u64, want_bytes: bool) -> Option<(u64, &[u8])> {
+    let mut i = 0;
+    while i < data.len() {
+        let (key, next) = read_varint(data, i)?;
+        i = next;
+        match key & 7 {
+            0 => {
+                let (value, next) = read_varint(data, i)?;
+                i = next;
+                if key >> 3 == field && !want_bytes {
+                    return Some((value, &[]));
+                }
+            },
+            1 => i += 8,
+            2 => {
+                let (len, next) = read_varint(data, i)?;
+                let end = next.checked_add(std::convert::TryFrom::try_from(len).ok()?)?;
+                let bytes = data.get(next..end)?;
+                i = end;
+                if key >> 3 == field && want_bytes {
+                    return Some((0, bytes));
+                }
+            },
+            5 => i += 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn protobuf_field(data: &[u8], field: u64) -> Option<&[u8]> {
+    protobuf_walk(data, field, true).map(|(_, bytes)| bytes)
+}
+
+fn protobuf_varint(data: &[u8], field: u64) -> Option<u64> {
+    protobuf_walk(data, field, false).map(|(value, _)| value)
+}
+
 pub(crate) fn parse_rfc3339_seconds(value: &str) -> Option<u64> {
     let bytes = value.as_bytes();
     let digits = |from: usize, len: usize| -> Option<i64> {

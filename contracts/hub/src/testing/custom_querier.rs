@@ -76,6 +76,15 @@ impl CustomQuerier {
             StakingQuerier::new("uluna", &self.bonded_validators, &self.full_delegations);
     }
 
+    /// Set the rewards a delegation has accrued (what withdrawing it would pay).
+    pub fn set_accumulated_rewards(&mut self, validator: &str, rewards: &[Coin]) {
+        for delegation in self.full_delegations.iter_mut().filter(|d| d.validator == validator) {
+            delegation.accumulated_rewards = rewards.to_vec();
+        }
+        self.staking_querier =
+            StakingQuerier::new("uluna", &self.bonded_validators, &self.full_delegations);
+    }
+
     pub fn set_bonded_validators(&mut self, validators: &[&str]) {
         self.bonded_validators = validators
             .iter()
