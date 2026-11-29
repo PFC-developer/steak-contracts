@@ -10,6 +10,16 @@ debug-assertions = false
 codegen-units = 1
 incremental = false
 
+# wasmvm 2 refuses to store a contract with a function that declares more
+# than 100 locals. At opt-level 3 the CW20 hub's `instantiate` export inlines
+# into 102, so the hub could not be stored on Terra. opt-level "z" inlines less
+# (largest hub function: 69 locals).
+[profile.release.package.pfc-steak-hub]
+opt-level = "z"
+
+[profile.release.package.pfc-steak-hub-tf]
+opt-level = "z"
+
 [profile.release]
 opt-level = 3
 debug = false
