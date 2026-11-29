@@ -7,7 +7,6 @@ pub mod math;
 pub mod queries;
 pub mod state;
 pub mod types;
-mod withdrawals;
 
 mod migrations;
 #[cfg(test)]
