@@ -1,0 +1,236 @@
+//! Rewards withdrawn by staking and distribution messages, as on chain: wasmd passes replies to
+//! those messages no events, so the hub must not depend on `coin_received` events to record them.
+
+use cosmwasm_std::{
+    Coin, CosmosMsg, Reply, StakingMsg, SubMsgResponse, SubMsgResult, Uint128,
+    testing::{MOCK_CONTRACT_ADDR, mock_env, mock_info},
+};
+use pfc_steak::{
+    hub::{Batch, ExecuteMsg, PendingBatch},
+    withdrawals::undelegate_completion,
+};
+
+use super::{helpers::mock_env_at_timestamp, tests::setup_test};
+use crate::{
+    contract::{REPLY_REGISTER_RECEIVED_COINS, REPLY_UNDELEGATE, execute, reply},
+    state::State,
+    types::Delegation,
+};
+
+/// The reply wasmd delivers on chain for a successful non-wasm submessage.
+fn chain_reply(id: u64, data: Option<Vec<u8>>) -> Reply {
+    Reply {
+        id,
+        result: SubMsgResult::Ok(SubMsgResponse {
+            events: vec![],
+            data: data.map(Into::into),
+        }),
+    }
+}
+
+fn unlocked(
+    deps: &cosmwasm_std::OwnedDeps<
+        cosmwasm_std::testing::MockStorage,
+        cosmwasm_std::testing::MockApi,
+        super::custom_querier::CustomQuerier,
+    >,
+) -> Vec<Coin> {
+    State::default().unlocked_coins.load(deps.as_ref().storage).unwrap()
+}
+
+#[test]
+fn harvest_records_withdrawn_rewards_without_reply_events() {
+    let mut deps = setup_test();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 341667, "uxyz"),
+        Delegation::new("bob", 341667, "uxyz"),
+        Delegation::new("charlie", 341666, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1000000);
+    deps.querier.set_accumulated_rewards("alice", &[Coin::new(100, "uxyz")]);
+    deps.querier.set_accumulated_rewards("bob", &[Coin::new(50, "uxyz"), Coin::new(7, "uother")]);
+
+    deps.querier.set_bank_balances(&[Coin::new(500, "uxyz")]);
+    let res = execute(deps.as_mut(), mock_env(), mock_info("worker", &[]), ExecuteMsg::Harvest {})
+        .unwrap();
+    assert_eq!(res.messages.len(), 4);
+    // Alice pays less than quoted, Bob pays two denoms, Charlie pays nothing.
+    for (native, other) in [(98, 0), (148, 7), (148, 7)] {
+        deps.querier
+            .set_bank_balances(&[Coin::new(500 + native, "uxyz"), Coin::new(other, "uother")]);
+        reply(deps.as_mut(), mock_env(), chain_reply(REPLY_REGISTER_RECEIVED_COINS, None)).unwrap();
+    }
+    assert_eq!(unlocked(&deps), vec![Coin::new(148, "uxyz"), Coin::new(7, "uother")]);
+}
+
+#[test]
+fn bond_records_the_rewards_its_delegation_withdraws() {
+    let mut deps = setup_test();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 100, "uxyz"),
+        Delegation::new("bob", 1000, "uxyz"),
+        Delegation::new("charlie", 1000, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 2100);
+    deps.querier.set_accumulated_rewards("alice", &[Coin::new(9, "uxyz")]);
+    deps.querier.set_accumulated_rewards("bob", &[Coin::new(40, "uxyz")]);
+
+    deps.querier.set_bank_balances(&[Coin::new(1200, "uxyz")]);
+    // Alice holds the smallest delegation, so the bond delegates to her.
+    let res = execute(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("user_1", &[Coin::new(1000, "uxyz")]),
+        ExecuteMsg::Bond {
+            receiver: None,
+            exec_msg: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        &res.messages[0].msg,
+        CosmosMsg::Staking(StakingMsg::Delegate { validator, .. }) if validator == "alice"
+    ));
+    deps.querier.set_bank_balances(&[Coin::new(209, "uxyz")]);
+    reply(deps.as_mut(), mock_env(), chain_reply(REPLY_REGISTER_RECEIVED_COINS, None)).unwrap();
+    assert_eq!(unlocked(&deps), vec![Coin::new(9, "uxyz")]);
+}
+
+#[test]
+fn overlapping_redelegations_register_only_successful_payments() {
+    let mut deps = setup_test();
+    deps.querier.set_staking_delegations(&[Delegation::new("alice", 900, "uxyz")]);
+    deps.querier.set_accumulated_rewards("alice", &[Coin::new(11, "uxyz")]);
+    deps.querier.set_bank_balances(&[Coin::new(500, "uxyz")]);
+    let moves =
+        execute(deps.as_mut(), mock_env(), mock_info("larry", &[]), ExecuteMsg::Rebalance {
+            minimum: Uint128::zero(),
+        })
+        .unwrap()
+        .messages;
+    assert_eq!(moves.len(), 2);
+    assert!(moves.iter().all(|m| matches!(&m.msg, CosmosMsg::Staking(StakingMsg::Redelegate { src_validator, .. }) if src_validator == "alice")));
+
+    reply(deps.as_mut(), mock_env(), Reply {
+        id: moves[0].id,
+        result: SubMsgResult::Err("redelegation refused".into()),
+    })
+    .unwrap();
+    assert!(unlocked(&deps).is_empty());
+    deps.querier.set_bank_balances(&[Coin::new(511, "uxyz")]);
+    reply(deps.as_mut(), mock_env(), chain_reply(moves[1].id, None)).unwrap();
+    assert_eq!(unlocked(&deps), vec![Coin::new(11, "uxyz")]);
+
+    // The final reply closed the observation. An unrelated later balance increase is idle.
+    deps.querier.set_bank_balances(&[Coin::new(999, "uxyz")]);
+    reply(deps.as_mut(), mock_env(), chain_reply(REPLY_REGISTER_RECEIVED_COINS, None)).unwrap();
+    assert_eq!(unlocked(&deps), vec![Coin::new(11, "uxyz")]);
+}
+
+/// `MsgUndelegateResponse { completion_time: Timestamp { seconds, nanos } }`.
+fn undelegate_response(seconds: u64, nanos: u32) -> Vec<u8> {
+    fn varint(mut n: u64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            out.push(
+                byte | if n > 0 {
+                    0x80
+                } else {
+                    0
+                },
+            );
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let mut timestamp = vec![0x08];
+    varint(seconds, &mut timestamp);
+    if nanos > 0 {
+        timestamp.push(0x10);
+        varint(u64::from(nanos), &mut timestamp);
+    }
+    let mut out = vec![0x0a];
+    varint(timestamp.len() as u64, &mut out);
+    out.extend(timestamp);
+    // amount (field 2), as SDK 0.50 adds: Coin { denom: "uxyz", amount: "5" }
+    out.extend([0x12, 0x09, 0x0a, 0x04, b'u', b'x', b'y', b'z', 0x12, 0x01, b'5']);
+    out
+}
+
+#[test]
+fn completion_time_is_read_from_the_undelegate_response() {
+    assert_eq!(undelegate_completion(&undelegate_response(1_795_920_194, 0)), Some(1_795_920_194));
+    assert_eq!(undelegate_completion(&undelegate_response(1_795_920_194, 1)), Some(1_795_920_195));
+    assert_eq!(undelegate_completion(&undelegate_response(u64::MAX, 1)), None);
+    assert_eq!(undelegate_completion(&undelegate_response(1_795_920_194, 1_000_000_000)), None);
+    assert_eq!(undelegate_completion(&[10, 3, 8, 1, 16]), None);
+    assert_eq!(undelegate_completion(&[]), None);
+    assert_eq!(undelegate_completion(&[0x0a, 0x05, 0x08]), None);
+}
+
+#[test]
+fn submitted_batch_takes_the_chain_completion_time_without_reply_events() {
+    let chain_end = 269201 + 1209600;
+    assert_batch_completion([Some(chain_end); 3], chain_end, true);
+}
+
+#[test]
+fn partial_or_differing_completion_times_keep_early_payments_reserved() {
+    let short = 269201 + 1209600;
+    let estimate = 269201 + 1814400;
+    let long = estimate + 7;
+    assert_batch_completion([Some(short), None, Some(short)], estimate, false);
+    assert_batch_completion([None, Some(long), Some(short)], long, false);
+    assert_batch_completion([Some(long), Some(short), Some(short)], long, false);
+}
+
+fn assert_batch_completion(ends: [Option<u64>; 3], expected: u64, uniform: bool) {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_staking_delegations(&[
+        Delegation::new("alice", 345782, "uxyz"),
+        Delegation::new("bob", 345782, "uxyz"),
+        Delegation::new("charlie", 345781, "uxyz"),
+    ]);
+    deps.querier.set_cw20_total_supply("steak_token", 1012043);
+    state
+        .pending_batch
+        .save(deps.as_mut().storage, &PendingBatch {
+            id: 1,
+            usteak_to_burn: Uint128::new(92876),
+            est_unbond_start_time: 269200,
+        })
+        .unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        mock_env_at_timestamp(269201),
+        mock_info(MOCK_CONTRACT_ADDR, &[]),
+        ExecuteMsg::SubmitBatch {},
+    )
+    .unwrap();
+    let undelegations = res.messages.iter().filter(|m| m.id == REPLY_UNDELEGATE).count();
+    assert_eq!(undelegations, 3);
+    let batch = state.previous_batches.load(deps.as_ref().storage, 1).unwrap();
+    assert_eq!(batch.est_unbond_end_time, 269201 + 1814400);
+
+    for end in &ends {
+        reply(
+            deps.as_mut(),
+            mock_env_at_timestamp(269201),
+            chain_reply(REPLY_UNDELEGATE, end.map(|end| undelegate_response(end, 0))),
+        )
+        .unwrap();
+    }
+    let batch: Batch = state.previous_batches.load(deps.as_ref().storage, 1).unwrap();
+    assert_eq!(batch.est_unbond_end_time, expected);
+    assert_eq!(
+        crate::state::CHAIN_REPORTED_END
+            .may_load(deps.as_ref().storage, 1)
+            .unwrap()
+            .unwrap_or(false),
+        uniform
+    );
+}

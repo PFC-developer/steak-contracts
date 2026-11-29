@@ -1,6 +1,7 @@
 # changelog
 
 ## 3.0.23
+* Both hubs record the bank balance changes from staking and reward withdrawals, including the rewards paid when a later redelegation succeeds after a refused move. The observation excludes existing balances, accounts for delegated principal and ends before fees or callbacks run. On chains that omit staking reply events, batches now read their unbonding completion time from the undelegation response.
 * build both hubs at `opt-level = "z"`: at opt-level 3 the CW20 hub's `instantiate` declared 102 locals, over the 100 wasmvm 2 accepts, so the hub could not be stored on Terra (wasmd 0.54) at all; `just check-wasm` checks the artifacts for this
 * idle swept by `ReinvestIdle` now reaches holders gradually: the shares the sweep locks (so the rate does not jump) are burned in a straight line over the idle release period (default 30 days, owner-set with the new `SetIdleReleasePeriod { period }`; 0 credits a sweep at once, and that sweep also releases whatever earlier sweeps still have locked). Bond, `SubmitBatch` and `ReinvestIdle` burn what is due before pricing, the `State` query prices as if it were burned, and shares still locked when a new sweep runs are released with it over a fresh period; the release is measured from the schedule's start, so how often it is touched does not change how fast it runs
 * CW20 hub: `ReturnDenom` records the returned native dust as rewards for the next harvest, as hub-tf does, instead of leaving it as idle balance that a `ReinvestIdle` sweep would lock

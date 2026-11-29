@@ -1,5 +1,6 @@
 pub mod hub;
 pub mod hub_tf;
+pub mod withdrawals;
 
 // this was copied from eris-staking's branch of STEAK.
 //

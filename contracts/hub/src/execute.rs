@@ -924,15 +924,21 @@ pub fn register_received_coins(
     env: Env,
     mut events: Vec<Event>,
 ) -> StdResult<Response> {
+    let measured =
+        pfc_steak::withdrawals::settle(deps.storage, &deps.querier, &env.contract.address, true)?;
     events.retain(|event| event.ty == "coin_received");
-    if events.is_empty() {
-        return Ok(Response::new());
-    }
-
-    // An event this cannot parse is skipped and counted rather than failing the reply, which
-    // would revert the staking message (and, for `RedelegateInactive`, the whole run). Native it
-    // carried then shows up as idle and can be restaked with `ReinvestIdle`.
+    let mut response = Response::new().add_attribute("action", "steakhub/register_received_coins");
     let mut received_coins = Coins(vec![]);
+    if events.is_empty() {
+        if measured.is_empty() {
+            return Ok(Response::new());
+        }
+        response = response.add_attribute(
+            "withdrawn_rewards",
+            measured.iter().map(Coin::to_string).collect::<Vec<_>>().join(","),
+        );
+        received_coins = Coins(measured);
+    }
     let mut unparsed = 0u32;
     for event in &events {
         match parse_coin_receiving_event(&env, event) {
@@ -948,7 +954,6 @@ pub fn register_received_coins(
         Ok(coins.0)
     })?;
 
-    let mut response = Response::new().add_attribute("action", "steakhub/register_received_coins");
     if unparsed > 0 {
         response = response.add_attribute("unparsed_coin_received", unparsed.to_string());
     }
@@ -1066,23 +1071,28 @@ pub fn submit_batch_deferred(reply: cosmwasm_std::Reply) -> Response {
         .add_event(Event::new("steakhub/submit_batch_deferred").add_attribute("reason", reason))
 }
 
-/// Reply for each undelegation `SubmitBatch` sends. The staking module reports when the unbonding
-/// actually completes (`unbond` event, `completion_time`); that, not `submit time +
-/// unbond_period`, is when the funds arrive. Set the batch's `est_unbond_end_time` to the latest
-/// completion among its undelegations, so a configured `unbond_period` that differs from the
-/// chain's cannot make `Reconcile` write the batch down before its funds are paid (or keep them
-/// waiting longer than needed). If the chain reports no completion time, the estimate stays.
+/// Complete the submitted batch after all undelegation replies. A leg without a usable time
+/// keeps the configured estimate. Only a common chain-reported end guarantees that none of
+/// the batch's funds can arrive earlier.
 pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
-    let events = match reply.result {
-        SubMsgResult::Ok(response) => response.events,
+    let (events, data) = match reply.result {
+        SubMsgResult::Ok(response) => (response.events, response.data),
         SubMsgResult::Err(err) => return Err(StdError::generic_err(err)),
     };
     let mut response = Response::new();
-    if let Some(completion) = latest_unbond_completion(&events) {
-        let (batch_id, seen) = SUBMITTED_BATCH.load(deps.storage)?;
-        let completion = seen.map_or(completion, |seen| seen.max(completion));
-        SUBMITTED_BATCH.save(deps.storage, &(batch_id, Some(completion)))?;
-        CHAIN_REPORTED_END.save(deps.storage, batch_id, &true)?;
+    // On chain the reply has no events; the completion time comes from the message's response
+    // data, a `MsgUndelegateResponse`.
+    let completion = data
+        .as_ref()
+        .and_then(|data| pfc_steak::withdrawals::undelegate_completion(data.as_slice()))
+        .or_else(|| latest_unbond_completion(&events));
+    let mut pending = SUBMITTED_BATCH.load(deps.storage)?;
+    if let Some((completion, same_chain_end)) = pending.record(completion) {
+        let batch_id = pending.batch_id;
+        SUBMITTED_BATCH.remove(deps.storage);
+        if same_chain_end {
+            CHAIN_REPORTED_END.save(deps.storage, batch_id, &true)?;
+        }
         let mut batch = State::default().previous_batches.load(deps.storage, batch_id)?;
         if batch.est_unbond_end_time != completion {
             response = response.add_event(
@@ -1094,6 +1104,8 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
             batch.est_unbond_end_time = completion;
             State::default().previous_batches.save(deps.storage, batch_id, &batch)?;
         }
+    } else {
+        SUBMITTED_BATCH.save(deps.storage, &pending)?;
     }
     // Undelegating also withdraws the delegation's pending rewards; register them as usual.
     let registered = register_received_coins(deps, env, events)?;
@@ -1236,7 +1248,16 @@ pub fn submit_batch(deps: DepsMut, env: Env) -> StdResult<Response> {
         est_unbond_start_time: current_time + epoch_period,
     })?;
 
-    SUBMITTED_BATCH.save(deps.storage, &(pending_batch.id, None))?;
+    if !new_undelegations.is_empty() {
+        SUBMITTED_BATCH.save(
+            deps.storage,
+            &pfc_steak::withdrawals::BatchCompletions::new(
+                pending_batch.id,
+                new_undelegations.len(),
+                current_time + unbond_period,
+            ),
+        )?;
+    }
     let undelegate_submsgs = new_undelegations
         .iter()
         .map(|d| SubMsg::reply_on_success(d.to_cosmos_msg(), REPLY_UNDELEGATE))
@@ -2056,7 +2077,16 @@ fn redelegation_skipped(id: u64, reason: String) -> Response {
 pub fn redelegate_inactive_reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     match reply.result {
         SubMsgResult::Ok(response) => register_received_coins(deps, env, response.events),
-        SubMsgResult::Err(err) => Ok(redelegation_skipped(reply.id, err)),
+        SubMsgResult::Err(err) => {
+            // The refused redelegation withdrew nothing.
+            pfc_steak::withdrawals::settle(
+                deps.storage,
+                &deps.querier,
+                &env.contract.address,
+                false,
+            )?;
+            Ok(redelegation_skipped(reply.id, err))
+        },
     }
 }
 

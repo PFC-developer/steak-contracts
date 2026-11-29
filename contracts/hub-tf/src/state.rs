@@ -98,9 +98,9 @@ pub(crate) const VALIDATORS_ACTIVE: Set<&str> =
 
 // pub(crate) const BATCH_KEY_RECONCILED_V101: &str = "previous_batches__reconciled_101";
 
-/// The batch `SubmitBatch` is undelegating, and the latest unbonding completion time the staking
-/// module reported for it so far (see `register_undelegation`).
-pub(crate) const SUBMITTED_BATCH: Item<(u64, Option<u64>)> = Item::new("submitted_batch_001");
+/// Written before the first undelegation and removed by the final reply in the same transaction.
+pub(crate) const SUBMITTED_BATCH: Item<pfc_steak::withdrawals::BatchCompletions> =
+    Item::new("submitted_batch_002");
 
 pub(crate) struct State<'a> {
     /// Account who can call certain privileged functions

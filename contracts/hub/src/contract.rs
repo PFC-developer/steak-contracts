@@ -50,7 +50,24 @@ pub fn instantiate(
 }
 
 #[entry_point]
-pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
+pub fn execute(
+    mut deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> StdResult<Response> {
+    let response = dispatch(deps.branch(), env.clone(), info, msg)?;
+    pfc_steak::withdrawals::snapshot(
+        deps.storage,
+        &deps.querier,
+        &env.contract.address,
+        &response,
+        |storage| State::default().denom.load(storage),
+    )?;
+    Ok(response)
+}
+
+fn dispatch(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
     let api = deps.api;
     match msg {
         ExecuteMsg::Receive(cw20_msg) => receive(deps, env, info, cw20_msg),
