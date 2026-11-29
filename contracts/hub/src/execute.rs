@@ -643,8 +643,10 @@ pub(crate) fn native_owed_to_batches(
     for batch in unreconciled {
         let counts = match mode {
             Owed::DueBy(now) => batch.est_unbond_end_time <= now,
+            // A chain-reported end is rounded up to whole seconds, so the unbonding may have
+            // completed, and paid, up to a second before it.
             Owed::PossiblyPaid(now) => {
-                batch.est_unbond_end_time <= now
+                batch.est_unbond_end_time <= now.saturating_add(1)
                     || !CHAIN_REPORTED_END.may_load(storage, batch.id)?.unwrap_or(false)
             },
         };
@@ -1085,7 +1087,11 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
     let completion = data
         .as_ref()
         .and_then(|data| pfc_steak::withdrawals::undelegate_completion(data.as_slice()))
-        .or_else(|| latest_unbond_completion(&events));
+        .or_else(|| latest_unbond_completion(&events))
+        // An unbonding cannot complete in the block that submits it. A time at or before it is
+        // not a real completion, and accepting it would let `Reconcile` write the batch down
+        // before its funds arrive; keep the configured estimate instead.
+        .filter(|&completion| completion > env.block.time.seconds());
     let mut pending = SUBMITTED_BATCH.load(deps.storage)?;
     if let Some((completion, same_chain_end)) = pending.record(completion) {
         let batch_id = pending.batch_id;
