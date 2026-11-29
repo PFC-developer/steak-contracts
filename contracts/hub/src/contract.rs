@@ -404,6 +404,9 @@ pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Respo
     };
 
     let reserve_pending = native_reserved == "pending";
+    // The batch-completion record moved to `submitted_batch_002`. The old entry only lives
+    // within a `SubmitBatch` transaction, but drop any copy an earlier version left behind.
+    deps.storage.remove(b"submitted_batch_001");
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     Ok(Response::new()
