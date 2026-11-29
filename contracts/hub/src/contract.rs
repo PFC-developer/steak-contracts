@@ -152,6 +152,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
         ExecuteMsg::SetUnbondPeriod {
             unbond_period,
         } => execute::set_unbond_period(deps, env, info.sender, unbond_period),
+        ExecuteMsg::SetIdleReleasePeriod {
+            period,
+        } => execute::set_idle_release_period(deps, info.sender, period),
         ExecuteMsg::SetDustCollector {
             dust_collector,
         } => execute::set_dust_collector(deps, env, info.sender, dust_collector),

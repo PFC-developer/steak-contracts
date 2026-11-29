@@ -23,8 +23,31 @@ pub(crate) const RECONCILE_OBSERVED_HEIGHTS: Map<u64, u64> =
 pub(crate) const NATIVE_RESERVED: Item<Uint128> = Item::new("native_reserved_001");
 
 /// Derivative tokens the hub minted to itself at zero supply or while sweeping idle native. They
-/// are held by the hub and never redeemed; burning stray tokens must leave them alone.
+/// are held by the hub and never redeemed; burning stray tokens must leave them alone. Those from
+/// a sweep are burned over time (`SWEPT_SHARE_RELEASE`); the zero-supply ones stay.
 pub(crate) const DEAD_SHARES: Item<Uint128> = Item::new("dead_shares_001");
+
+/// Dead shares a `ReinvestIdle` sweep locked that are still to be released to holders. They are
+/// burned in a straight line from `start` to `end` (see `release_swept_shares`), so the swept
+/// value reaches holders gradually instead of in one jump that a bond just before the sweep could
+/// capture. Included in `DEAD_SHARES` until burned.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SweptShareRelease {
+    /// Shares that have not yet been burned.
+    pub locked: Uint128,
+    /// Shares already burned from this schedule. Keeping this cumulative baseline makes release
+    /// independent of how often transactions touch the schedule.
+    #[serde(default)]
+    pub released: Uint128,
+    pub start: u64,
+    pub end: u64,
+}
+pub(crate) const SWEPT_SHARE_RELEASE: Item<SweptShareRelease> =
+    Item::new("swept_share_release_001");
+/// Seconds over which a sweep's shares are released (`ExecuteMsg::SetIdleReleasePeriod`). Unset
+/// means `DEFAULT_IDLE_RELEASE_PERIOD`; 0 credits a sweep to holders at once.
+pub(crate) const IDLE_RELEASE_PERIOD: Item<u64> = Item::new("idle_release_period_001");
+pub(crate) const DEFAULT_IDLE_RELEASE_PERIOD: u64 = 30 * 24 * 60 * 60;
 
 /// Batches whose `est_unbond_end_time` came from the chain (the staking module's reported
 /// unbonding completion, see `register_undelegation`) rather than `submit time + unbond_period`.

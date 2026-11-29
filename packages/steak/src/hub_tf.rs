@@ -134,10 +134,12 @@ pub enum ExecuteMsg {
     /// holders.
     BurnStraySteak {},
     /// Owner only. Delegate native that sits in the contract unaccounted for (see
-    /// `QueryMsg::IdleFunds`). Proportional dead shares are locked in the hub at the same time, so
-    /// the sweep does not move the exchange rate: the swept value does not go to current holders
-    /// (nor back to a written-down batch); it is staked and locked. `amount` defaults to all of it
-    /// and may not exceed it. No fee is taken. Attached funds are refused.
+    /// `QueryMsg::IdleFunds`). Proportional shares are locked in the hub at the same time, so the
+    /// sweep does not move the exchange rate at once; they are then burned in a straight line over
+    /// the idle release period (see `SetIdleReleasePeriod`, default 30 days), which hands the swept
+    /// value to holders gradually. Shares still locked from an earlier sweep are released together
+    /// with the new ones over a fresh period. `amount` defaults to all of the idle funds and may
+    /// not exceed it. No fee is taken. Attached funds are refused.
     ReinvestIdle {
         amount: Option<Uint128>,
     },
@@ -181,6 +183,12 @@ pub enum ExecuteMsg {
     /// Set unbond period
     SetUnbondPeriod {
         unbond_period: u64,
+    },
+    /// Owner only. Seconds over which the shares a `ReinvestIdle` sweep locks are released to
+    /// holders (default 30 days). Takes effect from the next sweep; 0 credits a sweep to holders
+    /// at once.
+    SetIdleReleasePeriod {
+        period: u64,
     },
 
     /// Transfer Fee collection account to another account
