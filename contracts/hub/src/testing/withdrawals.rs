@@ -234,3 +234,40 @@ fn assert_batch_completion(ends: [Option<u64>; 3], expected: u64, uniform: bool)
         uniform
     );
 }
+
+#[test]
+fn a_completion_not_after_the_submitting_block_keeps_the_estimate() {
+    let estimate = 269201 + 1814400;
+    // Same second as the submission, and long before it: neither is a real completion.
+    assert_batch_completion([Some(269201); 3], estimate, false);
+    assert_batch_completion([Some(1); 3], estimate, false);
+}
+
+#[test]
+fn a_chain_reported_end_counts_as_possibly_paid_within_its_rounding_second() {
+    use crate::execute::{Owed, native_owed_to_batches};
+    let mut deps = setup_test();
+    crate::state::NATIVE_RESERVED.save(deps.as_mut().storage, &Uint128::zero()).unwrap();
+    let batch = Batch {
+        id: 9,
+        reconciled: false,
+        total_shares: Uint128::new(100),
+        amount_unclaimed: Uint128::new(1000),
+        // Rounded up from a completion during second 50_000.
+        est_unbond_end_time: 50_001,
+    };
+    State::default().previous_batches.save(deps.as_mut().storage, batch.id, &batch).unwrap();
+    crate::state::CHAIN_REPORTED_END.save(deps.as_mut().storage, batch.id, &true).unwrap();
+    let owed =
+        |now| native_owed_to_batches(deps.as_ref().storage, Owed::PossiblyPaid(now)).unwrap();
+    assert_eq!(owed(49_999), Some(Uint128::zero()));
+    assert_eq!(owed(50_000), Some(Uint128::new(1000)));
+}
+
+#[test]
+fn migration_drops_the_old_batch_completion_record() {
+    let mut deps = setup_test();
+    deps.as_mut().storage.set(b"submitted_batch_001", b"[1,null]");
+    crate::contract::migrate(deps.as_mut(), mock_env(), Default::default()).unwrap();
+    assert!(deps.as_ref().storage.get(b"submitted_batch_001").is_none());
+}
