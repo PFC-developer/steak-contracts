@@ -46,7 +46,7 @@ pub(crate) const DEFAULT_IDLE_RELEASE_PERIOD: u64 = 30 * 24 * 60 * 60;
 
 /// Batches whose `est_unbond_end_time` came from the chain (the staking module's reported
 /// unbonding completion, see `register_undelegation`) rather than `submit time + unbond_period`.
-/// Only for those is "not yet past its end" proof that the funds have not arrived.
+/// Such batches may already be paid during the second immediately before the rounded end.
 pub(crate) const CHAIN_REPORTED_END: Map<u64, bool> = Map::new("chain_reported_end_001");
 
 /// Progress of the one-time, paginated initialisation of `NATIVE_RESERVED` (see

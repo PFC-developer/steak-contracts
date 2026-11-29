@@ -2,7 +2,7 @@
 //! those messages no events, so the hub must not depend on `coin_received` events to record them.
 
 use cosmwasm_std::{
-    Coin, CosmosMsg, Reply, StakingMsg, SubMsgResponse, SubMsgResult, Uint128,
+    Coin, CosmosMsg, Env, Event, Reply, StakingMsg, SubMsgResponse, SubMsgResult, Uint128,
     testing::{MOCK_CONTRACT_ADDR, mock_env, mock_info},
 };
 use pfc_steak::{
@@ -188,6 +188,14 @@ fn partial_or_differing_completion_times_keep_early_payments_reserved() {
 }
 
 fn assert_batch_completion(ends: [Option<u64>; 3], expected: u64, uniform: bool) {
+    let replies = ends
+        .iter()
+        .map(|end| chain_reply(REPLY_UNDELEGATE, end.map(|s| undelegate_response(s, 0))))
+        .collect();
+    assert_batch_replies(mock_env_at_timestamp(269201), replies, expected, uniform);
+}
+
+fn assert_batch_replies(env: Env, replies: Vec<Reply>, expected: u64, uniform: bool) {
     let mut deps = setup_test();
     let state = State::default();
     deps.querier.set_staking_delegations(&[
@@ -207,7 +215,7 @@ fn assert_batch_completion(ends: [Option<u64>; 3], expected: u64, uniform: bool)
 
     let res = execute(
         deps.as_mut(),
-        mock_env_at_timestamp(269201),
+        env.clone(),
         mock_info(MOCK_CONTRACT_ADDR, &[]),
         ExecuteMsg::SubmitBatch {},
     )
@@ -217,13 +225,9 @@ fn assert_batch_completion(ends: [Option<u64>; 3], expected: u64, uniform: bool)
     let batch = previous_batches().load(deps.as_ref().storage, 1).unwrap();
     assert_eq!(batch.est_unbond_end_time, 269201 + 1814400);
 
-    for end in &ends {
-        reply(
-            deps.as_mut(),
-            mock_env_at_timestamp(269201),
-            chain_reply(REPLY_UNDELEGATE, end.map(|end| undelegate_response(end, 0))),
-        )
-        .unwrap();
+    assert_eq!(replies.len(), undelegations);
+    for msg in replies {
+        reply(deps.as_mut(), env.clone(), msg).unwrap();
     }
     let batch: Batch = previous_batches().load(deps.as_ref().storage, 1).unwrap();
     assert_eq!(batch.est_unbond_end_time, expected);
@@ -245,6 +249,37 @@ fn a_completion_not_after_the_submitting_block_keeps_the_estimate() {
 }
 
 #[test]
+fn completions_are_compared_at_block_precision_before_rounding() {
+    let mut env = mock_env_at_timestamp(269201);
+    env.block.time = env.block.time.plus_nanos(500_000_000);
+    let estimate = 269201 + 1814400;
+    for (nanos, event_time, expected, uniform) in [
+        (499_999_999, "1970-01-04T02:46:41.499999999Z", estimate, false),
+        (500_000_000, "1970-01-04T02:46:41.500000000Z", estimate, false),
+        (500_000_001, "1970-01-04T02:46:41.500000001Z", 269202, true),
+    ] {
+        let data = chain_reply(REPLY_UNDELEGATE, Some(undelegate_response(269201, nanos)));
+        assert_batch_replies(env.clone(), vec![data; 3], expected, uniform);
+        let mut event = chain_reply(REPLY_UNDELEGATE, None);
+        if let SubMsgResult::Ok(r) = &mut event.result {
+            r.events.push(Event::new("unbond").add_attribute("completion_time", event_time));
+        }
+        assert_batch_replies(env.clone(), vec![event; 3], expected, uniform);
+    }
+}
+
+#[test]
+fn stale_reply_data_allows_a_valid_event_completion() {
+    let mut msg = chain_reply(REPLY_UNDELEGATE, Some(undelegate_response(1, 0)));
+    if let SubMsgResult::Ok(response) = &mut msg.result {
+        response.events.push(
+            Event::new("unbond").add_attribute("completion_time", "1970-01-04T03:46:43.1+01:00"),
+        );
+    }
+    assert_batch_replies(mock_env_at_timestamp(269201), vec![msg; 3], 269204, true);
+}
+
+#[test]
 fn a_chain_reported_end_counts_as_possibly_paid_within_its_rounding_second() {
     use crate::execute::{Owed, native_owed_to_batches};
     let mut deps = setup_test();
@@ -263,6 +298,16 @@ fn a_chain_reported_end_counts_as_possibly_paid_within_its_rounding_second() {
         |now| native_owed_to_batches(deps.as_ref().storage, Owed::PossiblyPaid(now)).unwrap();
     assert_eq!(owed(49_999), Some(Uint128::zero()));
     assert_eq!(owed(50_000), Some(Uint128::new(1000)));
+    // A payout already in the balance cannot cover a shortfall in recorded harvest rewards.
+    let env = mock_env_at_timestamp(50_000);
+    deps.querier.set_bank_balances(&[Coin::new(1100, "uxyz")]);
+    State::default()
+        .unlocked_coins
+        .save(deps.as_mut().storage, &vec![Coin::new(300, "uxyz")])
+        .unwrap();
+    let (_, available) =
+        crate::execute::reinvestable(deps.as_ref(), &env, "uxyz", Uint128::zero()).unwrap();
+    assert_eq!(available, Uint128::new(100));
 }
 
 #[test]

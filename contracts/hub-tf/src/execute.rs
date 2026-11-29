@@ -20,8 +20,8 @@ use crate::{
         REPLY_UNDELEGATE, SPECIAL_SEND_MESSAGE_TO_TRANSFER,
     },
     helpers::{
-        get_denom_balance, latest_unbond_completion, parse_received_fund, query_all_delegations,
-        query_delegation, query_delegations,
+        get_denom_balance, parse_received_fund, query_all_delegations, query_delegation,
+        query_delegations,
     },
     injective, kujira,
     math::{
@@ -693,11 +693,11 @@ pub(crate) fn pending_rewards_net(
 #[derive(Clone, Copy)]
 pub(crate) enum Owed {
     /// Batches whose payout is due by `now` (reconciled, or unreconciled with their end at or
-    /// before `now`). Used to cap bonding recorded rewards: those are tracked and really in the
-    /// balance, so only funds a due batch needs must be left alone.
+    /// before `now`, allowing for rounding of a reported end). Used to cap reinvestment of
+    /// recorded rewards so funds a due batch needs remain in the balance.
     DueBy(u64),
     /// Every batch whose funds could already be in the balance: all unreconciled batches except
-    /// one whose end was reported by the chain (`CHAIN_REPORTED_END`) and is still after `now`. A
+    /// one whose chain-reported end is more than one second after `now`. A
     /// batch whose end is only the configured estimate may have been paid early. Used before
     /// treating any untracked balance as idle.
     PossiblyPaid(u64),
@@ -725,7 +725,11 @@ pub(crate) fn native_owed_to_batches(
     let mut owed = reserved;
     for batch in unreconciled {
         let counts = match mode {
-            Owed::DueBy(now) => batch.est_unbond_end_time <= now,
+            Owed::DueBy(now) => {
+                batch.est_unbond_end_time <= now
+                    || (batch.est_unbond_end_time == now.saturating_add(1)
+                        && CHAIN_REPORTED_END.may_load(storage, batch.id)?.unwrap_or(false))
+            },
             // A chain-reported end is rounded up to whole seconds, so the unbonding may have
             // completed, and paid, up to a second before it.
             Owed::PossiblyPaid(now) => {
@@ -1174,14 +1178,8 @@ pub fn register_undelegation(deps: DepsMut, env: Env, reply: Reply) -> StdResult
     let mut response = Response::new();
     // On chain the reply has no events; the completion time comes from the message's response
     // data, a `MsgUndelegateResponse`.
-    let completion = data
-        .as_ref()
-        .and_then(|data| pfc_steak::withdrawals::undelegate_completion(data.as_slice()))
-        .or_else(|| latest_unbond_completion(&events))
-        // An unbonding cannot complete in the block that submits it. A time at or before it is
-        // not a real completion, and accepting it would let `Reconcile` write the batch down
-        // before its funds arrive; keep the configured estimate instead.
-        .filter(|&completion| completion > env.block.time.seconds());
+    let completion =
+        pfc_steak::withdrawals::unbond_completion(data.as_ref(), &events, env.block.time);
     let mut pending = SUBMITTED_BATCH.load(deps.storage)?;
     if let Some((completion, same_chain_end)) = pending.record(completion) {
         let batch_id = pending.batch_id;
