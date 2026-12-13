@@ -9,7 +9,7 @@ use cosmwasm_std::{
 use cw20::{Cw20ExecuteMsg, MinterResponse};
 use cw20_base::msg::InstantiateMsg as Cw20InstantiateMsg;
 use pfc_steak::hub::{
-    Batch, CallbackMsg, ConfigResponse, ExecuteMsg, IdleFundsResponse, InstantiateMsg,
+    Batch, CallbackMsg, ConfigResponse, ExecuteMsg, IdleFundsResponse, InstantiateMsg, MigrateMsg,
     PendingBatch, QueryMsg, ReceiveMsg, StateResponse, UnbondRequest,
     UnbondRequestsByBatchResponseItem, UnbondRequestsByUserResponseItem,
 };
@@ -155,6 +155,61 @@ fn migration_repairs_active_validator_registry() {
             |attribute| attribute.key == "validator_registry_repairs" && attribute.value == "1"
         )
     );
+}
+
+#[test]
+fn migration_can_recover_owner_and_replace_active_validators() {
+    let mut deps = setup_test();
+    let state = State::default();
+    deps.querier.set_bonded_validators(&["delta", "echo"]);
+    state.new_owner.save(deps.as_mut().storage, &Addr::unchecked("pending")).unwrap();
+
+    let response = migrate(deps.as_mut(), mock_env(), MigrateMsg {
+        new_owner: Some("recovered_owner".to_string()),
+        validators: Some(vec!["delta".to_string(), "echo".to_string()]),
+    })
+    .unwrap();
+
+    assert_eq!(
+        state.owner.load(deps.as_ref().storage).unwrap(),
+        Addr::unchecked("recovered_owner")
+    );
+    assert!(state.new_owner.may_load(deps.as_ref().storage).unwrap().is_none());
+    assert_eq!(state.validators.load(deps.as_ref().storage).unwrap(), vec![
+        "delta".to_string(),
+        "echo".to_string()
+    ]);
+    assert_eq!(state.validators_active.load(deps.as_ref().storage).unwrap(), vec![
+        "delta".to_string(),
+        "echo".to_string()
+    ]);
+    assert!(response.attributes.iter().any(|attribute| {
+        attribute.key == "recovered_owner" && attribute.value == "recovered_owner"
+    }));
+    assert!(
+        response
+            .attributes
+            .iter()
+            .any(|attribute| { attribute.key == "recovered_validators" && attribute.value == "2" })
+    );
+}
+
+#[test]
+fn migration_recovery_rejects_invalid_validator_sets() {
+    for validators in
+        [vec![], vec!["alice".to_string(), "alice".to_string()], vec!["not_bonded".to_string()]]
+    {
+        let mut deps = setup_test();
+        let err = migrate(deps.as_mut(), mock_env(), MigrateMsg {
+            new_owner: None,
+            validators: Some(validators),
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("migration validator set")
+                || err.to_string().contains("migration validator is not bonded")
+        );
+    }
 }
 
 #[test]

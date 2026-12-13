@@ -1,5 +1,8 @@
 # changelog
 
+## 3.0.24
+* `MigrateMsg` can optionally recover the internal owner and replace the exact active validator set. Recovery rejects empty, duplicate, and non-bonded validator sets, clears any pending ownership transfer, and leaves existing delegations in place for the resumable `RedelegateInactive` flow.
+
 ## 3.0.23
 * Both hubs record the bank balance changes from staking and reward withdrawals, including the rewards paid when a later redelegation succeeds after a refused move. The observation excludes existing balances, accounts for delegated principal and ends before fees or callbacks run. On chains that omit staking reply events, batches now read their unbonding completion time from the undelegation response.
 * build both hubs at `opt-level = "z"`: at opt-level 3 the CW20 hub's `instantiate` declared 102 locals, over the 100 wasmvm 2 accepts, so the hub could not be stored on Terra (wasmd 0.54) at all; `just check-wasm` checks the artifacts for this

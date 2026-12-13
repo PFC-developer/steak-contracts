@@ -1,4 +1,4 @@
-use std::convert::TryInto;
+use std::{collections::BTreeSet, convert::TryInto};
 
 use cosmwasm_std::{
     Binary, Decimal, Deps, DepsMut, Env, MessageInfo, Reply, Response, StdError, StdResult,
@@ -296,7 +296,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 }
 
 #[entry_point]
-pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Response> {
+pub fn migrate(mut deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
     let contract_version = match get_contract_version(deps.storage) {
         Ok(version) => version,
         Err(_) => ContractVersion {
@@ -390,6 +390,35 @@ pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Respo
         state.validators_active.save(deps.storage, &active_validators)?;
     }
 
+    let mut recovered_owner = "unchanged".to_string();
+    if let Some(new_owner) = msg.new_owner {
+        let new_owner = deps.api.addr_validate(&new_owner)?;
+        state.owner.save(deps.storage, &new_owner)?;
+        state.new_owner.remove(deps.storage);
+        recovered_owner = new_owner.to_string();
+    }
+
+    let mut recovered_validators = "unchanged".to_string();
+    if let Some(validators) = msg.validators {
+        if validators.is_empty() {
+            return Err(StdError::generic_err("migration validator set cannot be empty"));
+        }
+        let unique: BTreeSet<&String> = validators.iter().collect();
+        if unique.len() != validators.len() {
+            return Err(StdError::generic_err("migration validator set contains duplicates"));
+        }
+        for validator in &validators {
+            if deps.querier.query_validator(validator.clone())?.is_none() {
+                return Err(StdError::generic_err(format!(
+                    "migration validator is not bonded: {validator}"
+                )));
+            }
+        }
+        state.validators.save(deps.storage, &validators)?;
+        state.validators_active.save(deps.storage, &validators)?;
+        recovered_validators = validators.len().to_string();
+    }
+
     let reserve_initialization =
         execute::prepare_native_reserved_initialization(deps.branch(), &env)?;
     let (native_reserved, legacy_written_down, unlocked_written_off) = match &reserve_initialization
@@ -415,6 +444,8 @@ pub fn migrate(mut deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Respo
         .add_attribute("previous_contract_version", &contract_version.version)
         .add_attribute("new_contract_name", CONTRACT_NAME)
         .add_attribute("new_contract_version", CONTRACT_VERSION)
+        .add_attribute("recovered_owner", recovered_owner)
+        .add_attribute("recovered_validators", recovered_validators)
         .add_attribute("validator_registry_repairs", validator_registry_repairs.to_string())
         .add_attribute("native_reserved", native_reserved)
         .add_attribute("pool_written_down", legacy_written_down)

@@ -1,7 +1,7 @@
 use std::{fmt::Display, str::FromStr};
 
 use cosmwasm_std::{
-    Addr, Binary, Coin, CosmosMsg, Decimal, Empty, StdResult, Uint128, WasmMsg, to_json_binary,
+    Addr, Binary, Coin, CosmosMsg, Decimal, StdResult, Uint128, WasmMsg, to_json_binary,
 };
 use cw20::Cw20ReceiveMsg;
 use cw20_base::msg::InstantiateMarketingInfo as Cw20InstantiateMarketingInfo;
@@ -411,7 +411,19 @@ impl From<UnbondRequest> for UnbondRequestsByUserResponseItem {
     }
 }
 
-pub type MigrateMsg = Empty;
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+pub struct MigrateMsg {
+    /// Optional replacement for the contract's internal owner. A Wasm admin can already replace
+    /// the entire contract implementation during migration; exposing the owner rotation here lets
+    /// governance recover a hub whose original owner key is unavailable without rewriting state.
+    #[serde(default)]
+    pub new_owner: Option<String>,
+    /// Optional exact replacement for both the validator whitelist and active validator set.
+    /// Existing delegations are not moved by migration; call `RedelegateInactive` afterwards to
+    /// drain stake from validators that are no longer active.
+    #[serde(default)]
+    pub validators: Option<Vec<String>>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Copy, JsonSchema)]
 pub enum FeeType {
