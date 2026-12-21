@@ -10,6 +10,11 @@ format:
 test:
   cargo test
 
+# Local wasm build. Pinned to Rust 1.78: linking the contracts for wasm fails on current stable.
+# Arguments go to cargo, e.g. `just wasm -p pfc-lst-to-xluna`; the default is every crate.
+wasm *args='--workspace':
+  cargo +1.78.0 build --release --locked --lib --target wasm32-unknown-unknown {{args}}
+
 optimize:
   docker run --rm -v "$(pwd)":/code \
     --mount type=volume,source="$(basename "$(pwd)")_cache",target=/target \
