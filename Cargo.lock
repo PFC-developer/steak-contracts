@@ -671,6 +671,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pfc-lst-adapter"
+version = "0.1.0"
+
+[[package]]
+name = "pfc-lst-to-xluna"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw2 1.1.2",
+ "thiserror",
+]
+
+[[package]]
 name = "pfc-steak"
 version = "3.0.23"
 dependencies = [
