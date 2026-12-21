@@ -30,3 +30,48 @@ pub struct ApprovedAdapter {
     pub code_id: u64,
     pub version: String,
 }
+
+#[cw_serde]
+pub enum ExecuteMsg {
+    /// Owner only. Nominate a new owner, replacing any pending nomination.
+    TransferOwnership {
+        new_owner: String,
+    },
+    /// Nominee only, within the acceptance window.
+    AcceptOwnership {},
+    /// Owner only.
+    CancelOwnershipTransfer {},
+    Owner(OwnerMsg),
+}
+
+/// Actions open to the owner through `ExecuteMsg::Owner` and to governance through
+/// `SudoMsg::Owner`.
+#[cw_serde]
+pub enum OwnerMsg {
+    /// Stop intake for one market, or for all of them when `asset` is absent.
+    Pause {
+        asset: Option<String>,
+    },
+    /// Undo the matching `Pause`.
+    Resume {
+        asset: Option<String>,
+    },
+}
+
+/// Only the chain can send these, through a governance proposal.
+#[cw_serde]
+pub enum SudoMsg {
+    /// Replace the owner immediately and clear any pending nomination.
+    ForceOwner {
+        owner: String,
+    },
+    ApproveAdapterCode {
+        code_id: u64,
+        version: String,
+    },
+    SetModuleFault {
+        asset: String,
+        faulty: bool,
+    },
+    Owner(OwnerMsg),
+}

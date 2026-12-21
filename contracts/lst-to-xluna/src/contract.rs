@@ -1,10 +1,11 @@
-use cosmwasm_std::{DepsMut, Env, MessageInfo, Response, entry_point};
+use cosmwasm_std::{DepsMut, Env, MessageInfo, Response, Storage, entry_point};
 use cw2::set_contract_version;
 
 use crate::{
     chain::assert_chain,
     error::ContractError,
-    msg::InstantiateMsg,
+    msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, SudoMsg},
+    ownership,
     state::{
         APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER, MINT_REFUSAL_RECOVERY_DELAY,
         OWNERSHIP, Ownership,
@@ -42,13 +43,112 @@ pub fn instantiate(
     })?;
 
     for adapter in msg.approved_adapters {
-        if APPROVED_ADAPTERS.has(deps.storage, adapter.code_id) {
-            return Err(ContractError::DuplicateIdentity {
-                identity: format!("adapter code {}", adapter.code_id),
-            });
-        }
-        APPROVED_ADAPTERS.save(deps.storage, adapter.code_id, &adapter.version)?;
+        approve_adapter(deps.storage, adapter)?;
     }
 
     Ok(Response::new())
+}
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> {
+    match msg {
+        ExecuteMsg::TransferOwnership {
+            new_owner,
+        } => {
+            ownership::assert_owner(deps.storage, &info.sender)?;
+            ownership::transfer(deps, env, new_owner)
+        },
+        ExecuteMsg::AcceptOwnership {} => ownership::accept(deps, env, info.sender),
+        ExecuteMsg::CancelOwnershipTransfer {} => {
+            ownership::assert_owner(deps.storage, &info.sender)?;
+            ownership::cancel(deps)
+        },
+        ExecuteMsg::Owner(msg) => {
+            ownership::assert_owner(deps.storage, &info.sender)?;
+            execute_owner(deps, env, msg)
+        },
+    }
+}
+
+#[entry_point]
+pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractError> {
+    match msg {
+        SudoMsg::ForceOwner {
+            owner,
+        } => ownership::force(deps, owner),
+        SudoMsg::ApproveAdapterCode {
+            code_id,
+            version,
+        } => {
+            approve_adapter(deps.storage, ApprovedAdapter {
+                code_id,
+                version,
+            })?;
+            Ok(Response::new()
+                .add_attribute("action", "lst2x/approve_adapter_code")
+                .add_attribute("code_id", code_id.to_string()))
+        },
+        // Markets arrive in Task 7.
+        SudoMsg::SetModuleFault {
+            asset,
+            ..
+        } => Err(ContractError::UnknownMarket {
+            asset,
+        }),
+        SudoMsg::Owner(msg) => execute_owner(deps, env, msg),
+    }
+}
+
+/// Run an owner action. The caller checks authority: `execute` requires the owner, and only the
+/// chain can reach `sudo`.
+pub fn execute_owner(deps: DepsMut, _env: Env, msg: OwnerMsg) -> Result<Response, ContractError> {
+    match msg {
+        OwnerMsg::Pause {
+            asset,
+        } => set_paused(deps, asset, true),
+        OwnerMsg::Resume {
+            asset,
+        } => set_paused(deps, asset, false),
+    }
+}
+
+fn set_paused(
+    deps: DepsMut,
+    asset: Option<String>,
+    paused: bool,
+) -> Result<Response, ContractError> {
+    // Markets arrive in Task 7.
+    if let Some(asset) = asset {
+        return Err(ContractError::UnknownMarket {
+            asset,
+        });
+    }
+    CONFIG.update(deps.storage, |mut config| -> Result<_, ContractError> {
+        config.intake_paused = paused;
+        Ok(config)
+    })?;
+    let action = if paused {
+        "lst2x/pause"
+    } else {
+        "lst2x/resume"
+    };
+    Ok(Response::new().add_attribute("action", action))
+}
+
+fn approve_adapter(
+    storage: &mut dyn Storage,
+    adapter: ApprovedAdapter,
+) -> Result<(), ContractError> {
+    if APPROVED_ADAPTERS.has(storage, adapter.code_id) {
+        return Err(ContractError::DuplicateIdentity {
+            identity: format!("adapter code {}", adapter.code_id),
+        });
+    }
+    APPROVED_ADAPTERS.save(storage, adapter.code_id, &adapter.version)?;
+    Ok(())
 }

@@ -12,6 +12,20 @@ pub enum ContractError {
         actual: String,
     },
 
+    #[error("unauthorized")]
+    Unauthorized {},
+
+    #[error("no pending owner")]
+    NoPendingOwner {},
+
+    #[error("the window to accept ownership has expired")]
+    OwnershipWindowExpired {},
+
+    #[error("unknown market: {asset}")]
+    UnknownMarket {
+        asset: String,
+    },
+
     #[error("duplicate identity: {identity}")]
     DuplicateIdentity {
         identity: String,
