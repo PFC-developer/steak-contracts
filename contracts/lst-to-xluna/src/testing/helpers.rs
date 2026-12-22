@@ -1,8 +1,10 @@
 use std::marker::PhantomData;
 
 use cosmwasm_std::{
-    Addr, Decimal, Env, OwnedDeps, Uint128, from_json,
+    Addr, Decimal, Env, OwnedDeps, Reply, Response, SubMsgResponse, SubMsgResult, Uint128, coin,
+    from_json,
     testing::{MockApi, MockStorage, mock_env, mock_info},
+    to_json_binary,
 };
 use pfc_lst_adapter::{
     AdapterQueryMsg, AssetRef, InfoResponse, RateUpdateResponse, RedemptionValueResponse,
@@ -11,9 +13,13 @@ use pfc_lst_adapter::{
 use super::querier::{MockPledge, MockQuerier, answer, unsupported};
 use crate::{
     astroport::{AssetInfo, FactoryQueryMsg, PairInfo, PairQueryMsg, SimulationResponse},
-    contract::{instantiate, sudo},
+    contract::{execute, instantiate, reply, sudo},
+    error::ContractError,
     markets::asset_key,
-    msg::{ApprovedAdapter, InstantiateMsg, MarketParams, OwnerMsg, PledgePin, SudoMsg},
+    msg::{
+        ApprovedAdapter, ConvertParams, Cw20HookMsg, ExecuteMsg, InstantiateMsg, MarketParams,
+        OwnerMsg, PledgePin, RouteMode, SudoMsg,
+    },
     pledge::{Epoch, PoolSnapshot, PreviewOutcome},
 };
 
@@ -259,4 +265,59 @@ pub fn setup_open(asset: AssetRef) -> (MockDeps, Env) {
     set_pool(&mut deps, pool_of(1_100_000_000_000, 1_000_000_000_000));
     set_sale_output(&mut deps, &asset, Some(99_500_000));
     (deps, env)
+}
+
+/// Signed terms that the example sale meets, down to the lowest fill its tolerance allows.
+pub fn default_convert() -> ConvertParams {
+    ConvertParams {
+        route: RouteMode::SwapOnly,
+        min_xluna: Uint128::new(89_500_000),
+        min_luna: None,
+        quoted_luna: Uint128::new(99_500_000),
+        deadline_height: 1_001,
+        expected_terms_version: 1,
+    }
+}
+
+pub fn receive_msg(amount: u128, params: ConvertParams) -> ExecuteMsg {
+    ExecuteMsg::Receive(cw20::Cw20ReceiveMsg {
+        sender: "holder".to_string(),
+        amount: Uint128::new(amount),
+        msg: to_json_binary(&Cw20HookMsg::Convert(params)).unwrap(),
+    })
+}
+
+/// "holder" converts `amount` of `asset`.
+pub fn convert(
+    deps: &mut MockDeps,
+    env: &Env,
+    asset: &AssetRef,
+    amount: u128,
+    params: ConvertParams,
+) -> Result<Response, ContractError> {
+    let (info, msg) = match asset {
+        AssetRef::Cw20(token) => (mock_info(token.as_str(), &[]), receive_msg(amount, params)),
+        AssetRef::Native(denom) => {
+            (mock_info("holder", &[coin(amount, denom)]), ExecuteMsg::Convert(params))
+        },
+    };
+    execute(deps.as_mut(), env.clone(), info, msg)
+}
+
+pub fn reply_ok(deps: &mut MockDeps, env: &Env, id: u64) -> Result<Response, ContractError> {
+    let result = SubMsgResult::Ok(SubMsgResponse {
+        events: vec![],
+        data: None,
+    });
+    let msg = Reply {
+        id,
+        result,
+    };
+    reply(deps.as_mut(), env.clone(), msg)
+}
+
+/// Add to the converter's own balance.
+pub fn credit(deps: &mut MockDeps, env: &Env, denom: &str, amount: u128) {
+    let key = (env.contract.address.to_string(), denom.to_string());
+    *deps.querier.bank.entry(key).or_default() += Uint128::new(amount);
 }

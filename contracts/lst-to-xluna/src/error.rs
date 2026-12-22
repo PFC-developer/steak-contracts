@@ -1,6 +1,8 @@
 use cosmwasm_std::{StdError, Uint128};
 use thiserror::Error;
 
+use crate::quote::SaleUnavailable;
+
 #[derive(Error, Debug, PartialEq)]
 pub enum ContractError {
     #[error(transparent)]
@@ -91,6 +93,64 @@ pub enum ContractError {
 
     #[error("this route is disabled")]
     RouteDisabled {},
+
+    #[error("a conversion is in progress")]
+    OperationInProgress {},
+
+    #[error("the deadline height has passed")]
+    DeadlineExpired {},
+
+    #[error("attach exactly one supported coin, or none to a CW20 conversion")]
+    InvalidFunds {},
+
+    #[error("the amount is zero")]
+    ZeroAmount {},
+
+    #[error("signed terms version {expected}, but the market is at {current}")]
+    StaleTerms {
+        expected: u64,
+        current: u64,
+    },
+
+    #[error("min_xluna and quoted_luna must be signed and positive")]
+    MissingSignedTerms {},
+
+    #[error("sale unavailable: {0}")]
+    SaleUnavailable(#[from] SaleUnavailable),
+
+    #[error("the sale would return {actual} uluna, below the minimum of {min}")]
+    BelowMinSaleOutput {
+        min: Uint128,
+        actual: Uint128,
+    },
+
+    #[error("{actual} uxluna is below the signed minimum of {min}")]
+    BelowMinXluna {
+        min: Uint128,
+        actual: Uint128,
+    },
+
+    #[error("the sale returned {actual} uluna, below the minimum of {min}")]
+    InsufficientFill {
+        min: Uint128,
+        actual: Uint128,
+    },
+
+    #[error("the principal of {actual} uluna is below the market minimum of {min}")]
+    BelowMinClaim {
+        min: Uint128,
+        actual: Uint128,
+    },
+
+    #[error("Pledge would not accept the proceeds: {reason}")]
+    PreviewRejected {
+        reason: String,
+    },
+
+    #[error("unexpected reply {id}")]
+    UnknownReply {
+        id: u64,
+    },
 
     #[error("duplicate identity: {identity}")]
     DuplicateIdentity {

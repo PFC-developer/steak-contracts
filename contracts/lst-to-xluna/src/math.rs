@@ -57,6 +57,11 @@ fn less_bps(bps: u16) -> Result<Uint128, ContractError> {
     Uint128::new(BPS).checked_sub(Uint128::from(bps)).map_err(overflow)
 }
 
+/// `a / b` as a `Decimal`, rounded up.
+pub fn ratio_ceil(a: Uint128, b: Uint128) -> Result<Decimal, ContractError> {
+    Ok(Decimal::new(narrow(mul_div_ceil(a, Decimal::one().atomics(), b)?)?))
+}
+
 /// Split an amount into the fee, rounded down, and the rest.
 fn split_fee(amount: Uint128) -> Result<(Uint128, Uint128), ContractError> {
     let fee = narrow(mul_div_floor(amount, FEE_BPS, BPS)?)?;

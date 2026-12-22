@@ -16,6 +16,10 @@ pub const OWNERSHIP: Item<Ownership> = Item::new("ownership");
 pub const APPROVED_ADAPTERS: Map<u64, String> = Map::new("approved_adapters");
 /// Keyed by `markets::asset_key`.
 pub const MARKETS: Map<&str, Market> = Map::new("markets");
+/// The conversion this transaction is running. Never survives a transaction.
+pub const ACTIVE_OP: Item<ActiveOp> = Item::new("active_op");
+/// ID of the last conversion started.
+pub const OP_SEQ: Item<u64> = Item::new("op_seq");
 
 #[cw_serde]
 pub struct Config {
@@ -66,4 +70,28 @@ pub struct Qualifications {
     pub pricing: bool,
     pub holder_redemption: bool,
     pub protocol_redemption: bool,
+}
+
+#[cw_serde]
+pub struct ActiveOp {
+    pub id: u64,
+    pub holder: Addr,
+    pub asset_key: String,
+    /// LST kept as the fee.
+    pub h: Uint128,
+    /// LST sold.
+    pub r: Uint128,
+    /// Least uluna the sale may return.
+    pub min_out: Uint128,
+    pub min_xluna: Uint128,
+    /// uluna held before the swap.
+    pub luna_before: Uint128,
+    /// uxluna held before the deposit.
+    pub xluna_before: Uint128,
+    /// uluna kept as the fee. Zero until the swap returns.
+    pub m: Uint128,
+    /// uluna deposited. Zero until the swap returns.
+    pub p: Uint128,
+    /// Pledge's idempotency key for the deposit.
+    pub operation_id: String,
 }

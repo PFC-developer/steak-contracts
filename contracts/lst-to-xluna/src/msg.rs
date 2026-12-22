@@ -1,5 +1,6 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Decimal, Uint128};
+use cw20::Cw20ReceiveMsg;
 use pfc_lst_adapter::{AssetRef, RateUpdateResponse};
 
 use crate::state::{Config, Market, Ownership};
@@ -45,6 +46,31 @@ pub enum ExecuteMsg {
     /// Owner only.
     CancelOwnershipTransfer {},
     Owner(OwnerMsg),
+    /// Convert a CW20 LST. The token calls this for a `Send` carrying `Cw20HookMsg`.
+    Receive(Cw20ReceiveMsg),
+    /// Convert a bank LST, attached as the only coin.
+    Convert(ConvertParams),
+}
+
+#[cw_serde]
+pub enum Cw20HookMsg {
+    Convert(ConvertParams),
+}
+
+/// The terms a holder signs, taken from a quote.
+#[cw_serde]
+pub struct ConvertParams {
+    pub route: RouteMode,
+    /// Least uxluna to receive.
+    pub min_xluna: Uint128,
+    /// Least uluna principal on the redemption route. Unused until a market can redeem.
+    pub min_luna: Option<Uint128>,
+    /// The quote's `quoted_luna`. The sale may return less only by the market's tolerance.
+    pub quoted_luna: Uint128,
+    /// The conversion must run below this height.
+    pub deadline_height: u64,
+    /// The quote's `terms_version`.
+    pub expected_terms_version: u64,
 }
 
 /// Actions open to the owner through `ExecuteMsg::Owner` and to governance through

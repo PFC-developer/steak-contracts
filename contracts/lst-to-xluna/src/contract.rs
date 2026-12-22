@@ -1,17 +1,17 @@
 use cosmwasm_std::{
-    Binary, Deps, DepsMut, Env, MessageInfo, Response, Storage, entry_point, to_json_binary,
+    Binary, Deps, DepsMut, Env, MessageInfo, Reply, Response, Storage, entry_point, to_json_binary,
 };
 use cw2::set_contract_version;
 
 use crate::{
     chain::assert_chain,
     error::ContractError,
-    markets,
+    intake, markets,
     msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, QueryMsg, SudoMsg},
-    ownership, queries, quote,
+    ownership, queries, quote, sale,
     state::{
-        APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER, MINT_REFUSAL_RECOVERY_DELAY,
-        OWNERSHIP, Ownership,
+        ACTIVE_OP, APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER,
+        MINT_REFUSAL_RECOVERY_DELAY, OWNERSHIP, Ownership,
     },
 };
 
@@ -59,6 +59,10 @@ pub fn execute(
     info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
+    // The pair or a token could call back while a sale is in flight.
+    if ACTIVE_OP.exists(deps.storage) {
+        return Err(ContractError::OperationInProgress {});
+    }
     match msg {
         ExecuteMsg::TransferOwnership {
             new_owner,
@@ -75,6 +79,18 @@ pub fn execute(
             ownership::assert_owner(deps.storage, &info.sender)?;
             execute_owner(deps, env, msg)
         },
+        ExecuteMsg::Receive(msg) => intake::receive(deps, env, info, msg),
+        ExecuteMsg::Convert(params) => intake::convert_native(deps, env, info, params),
+    }
+}
+
+#[entry_point]
+pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
+    match msg.id {
+        sale::REPLY_SWAP => sale::on_swap_reply(deps, env),
+        id => Err(ContractError::UnknownReply {
+            id,
+        }),
     }
 }
 

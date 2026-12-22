@@ -170,7 +170,9 @@ fn only_sudo_approves_adapter_code() {
             | OwnerMsg::SetLimits {
                 ..
             },
-        ) => true,
+        )
+        | ExecuteMsg::Receive(_)
+        | ExecuteMsg::Convert(_) => true,
     };
     assert!(cannot_approve(&transfer_to("new")));
 
