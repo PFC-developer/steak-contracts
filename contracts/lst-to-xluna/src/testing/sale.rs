@@ -109,9 +109,11 @@ fn the_pair_check_is_never_stricter_than_the_bound() {
     for _ in 0..500 {
         let (mut deps, env) = setup_open(cw20_lst());
         set_pool(&mut deps, pool_of(1_100_000_000_000_000, 1_000_000_000_000_000));
-        // Sales near redemption value, on issuers worth 0.1 to 10 uluna per unit.
-        let amount = 10_000_000 + next(1_000_000_000_000);
-        let rate = 1_000 + next(99_000);
+        // Sales near redemption value, on issuers worth 0.1 uluna to 1,000 LUNA per unit. The more
+        // a unit is worth, the more digits the belief price loses.
+        let scale = 10u128.pow(next(9) as u32 - 1);
+        let amount = (10_000_000 + next(1_000_000_000_000)) / scale + 1_000;
+        let rate = (1_000 + next(99_000)) * scale;
         set_adapter(&mut deps, "adapter", cw20_lst(), rate, 10_000);
         let value = u(amount - amount * 50 / 10_000).multiply_ratio(rate, 10_000u128).u128();
         let output = value - next(value / 100) + 1;
