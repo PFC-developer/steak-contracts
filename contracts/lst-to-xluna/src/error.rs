@@ -29,6 +29,31 @@ pub enum ContractError {
     #[error("zero denominator")]
     ZeroDenominator {},
 
+    #[error("the Pledge pool does not match the configured one")]
+    PoolIdentityMismatch {},
+
+    #[error("Pledge pool data is for height {actual}, expected {expected}")]
+    StalePoolData {
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error("inconsistent Pledge pool data: {reason}")]
+    InconsistentPoolData {
+        reason: String,
+    },
+
+    #[error("inconsistent Pledge deposit preview: {reason}")]
+    InconsistentPreview {
+        reason: String,
+    },
+
+    #[error("Pledge returned an invalid integer for {field}: {value:?}")]
+    MalformedPledgeInt {
+        field: String,
+        value: String,
+    },
+
     #[error("duplicate identity: {identity}")]
     DuplicateIdentity {
         identity: String,

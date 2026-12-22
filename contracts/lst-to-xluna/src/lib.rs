@@ -4,6 +4,7 @@ pub mod error;
 pub mod math;
 pub mod msg;
 pub mod ownership;
+pub mod pledge;
 pub mod state;
 
 #[cfg(test)]
