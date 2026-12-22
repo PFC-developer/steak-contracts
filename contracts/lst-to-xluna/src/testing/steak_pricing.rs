@@ -81,7 +81,7 @@ fn vested_steak_sale_enforces_the_hubs_effective_rate() {
     assert!(!q.sale.available);
     assert_eq!(q.quoted_luna, None);
 
-    for output in [79_600_000u128, 118_205_999, 118_206_000] {
+    for output in [79_600_000u128, 113_429_999, 113_430_000] {
         set_sale_output(&mut deps, &cw20_lst(), Some(output));
         let params = ConvertParams {
             min_xluna: Uint128::one(),
@@ -89,7 +89,7 @@ fn vested_steak_sale_enforces_the_hubs_effective_rate() {
             ..default_convert()
         };
         let result = convert(&mut deps, &env, &cw20_lst(), 80_000_000, params);
-        if output < 118_206_000 {
+        if output < 113_430_000 {
             assert_eq!(
                 result.unwrap_err(),
                 ContractError::SaleUnavailable(SaleUnavailable::BelowFloor)

@@ -1,9 +1,10 @@
 # changelog
 
 ## lst-to-xluna 0.1.0 (unreleased)
+* a sale must return at least 95% of the LST's redemption value, lowered from 99%: on 22 December 2026 ampLUNA sold for 97.7% on mainnet, so no sale would have qualified
 * new `contracts/lst-to-xluna`: converts a supported LST to native xLUNA in one transaction, by selling it through Astroport and depositing the LUNA into Pledge. Swap-only; redemption through the issuer is not available. Pledge rc7 implements the required queries in `proto/binding.proto`; actual converter execution, whole-transaction rollback and complete-route gas still need rehearsal qualification. Runs only on `pledgeway-rehearsal-1` by default. See [rc7 verification evidence](docs/evidence/2026-12-22-pledge-rc7-binding.md).
 * new query-only pricing adapters `contracts/lst-adapter-steak` (STEAK and bLUNA) and `contracts/lst-adapter-eris` (ampLUNA), sharing `packages/lst-adapter`
-* STEAK pricing excludes swept shares already due for burning, matching the hub's redemption rate. The adapter reconstructs the effective integer supply from the reported rate and rejects ambiguous or inconsistent responses, preserving the converter's 99% sale floor.
+* STEAK pricing excludes swept shares already due for burning, matching the hub's redemption rate. The adapter reconstructs the effective integer supply from the reported rate and rejects ambiguous or inconsistent responses, preserving the converter's sale floor.
 * Round the advisory Astroport belief price upward so unequal asset units cannot make the pair reject an otherwise qualifying fill, including an unchanged quote at zero tolerance. The converter still rejects measured proceeds one uluna below its exact sale floor.
 * both adapters refuse to instantiate unless the hub's config names the configured token; the STEAK adapter also requires a hub that stakes uluna
 

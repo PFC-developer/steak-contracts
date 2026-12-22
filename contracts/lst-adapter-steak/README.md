@@ -12,7 +12,7 @@ converter without a receipt it can attribute.
 
 The current hub's `total_usteak` includes swept shares already due for burning. The hub excludes
 them when pricing redemptions, so dividing backing by total supply can materially understate
-the value and weaken the converter's 99% sale floor.
+the value and weaken the converter's 95% sale floor.
 
 The adapter recovers the effective integer supply from the hub's rounded `exchange_rate`.
 For backing `B`, rate atomics `q` and effective supply `S`, the hub reports

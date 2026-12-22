@@ -373,12 +373,13 @@ def deploy(node):
     node.execute("owner", eris, {"update_config": {"allow_donations": True}})
     node.execute("owner", eris, {"donate": {}}, 3_000_000 * LUNA)
 
+    # ampLUNA sells for about 97.6% of redemption value, as it did on mainnet when this was written.
     markets = {}
     for name, issuer, field, adapter, kind, params, price in (
             ("ampLUNA", eris, "stake_token", "pfc_lst_adapter_eris", {"custom": "concentrated"},
              {"amp": "500", "gamma": "0.01", "mid_fee": "0.0003", "out_fee": "0.0045", "fee_gamma": "0.3",
-              "repeg_profit_threshold": "0.00000001", "min_price_scale_delta": "0.0000055", "price_scale": "2.5",
-              "ma_half_time": 600, "track_asset_balances": False}, 2.5),
+              "repeg_profit_threshold": "0.00000001", "min_price_scale_delta": "0.0000055", "price_scale": "2.44",
+              "ma_half_time": 600, "track_asset_balances": False}, 2.44),
             ("bLUNA", bluna, "steak_token", "pfc_lst_adapter_steak", {"stable": {}}, {"amp": 100}, 1)):
         asset = node.smart(issuer, {"config": {}})[field]
         infos = [ULUNA, token(asset)]

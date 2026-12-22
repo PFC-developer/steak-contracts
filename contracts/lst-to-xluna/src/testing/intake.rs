@@ -231,7 +231,7 @@ fn a_low_signed_quote_does_not_lower_the_redemption_floor() {
         ..default_convert()
     };
     convert(&mut deps, &env, &cw20_lst(), AMOUNT, signed).unwrap();
-    assert_eq!(ACTIVE_OP.load(&deps.storage).unwrap().min_out, u(98_505_000));
+    assert_eq!(ACTIVE_OP.load(&deps.storage).unwrap().min_out, u(94_525_000));
 }
 
 #[test]
