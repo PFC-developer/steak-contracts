@@ -109,6 +109,21 @@ pub fn set_limits(
         .add_attribute("terms_version", market.terms_version.to_string()))
 }
 
+/// Enable or disable sales. Routes are part of the signed terms, so this always advances the terms
+/// version, as `set_limits` does.
+pub fn set_pricing(deps: DepsMut, key: String, enabled: bool) -> Result<Response, ContractError> {
+    let mut market = load_market(deps.storage, &key)?;
+    market.qualified.pricing = enabled;
+    market.terms_version += 1;
+    MARKETS.save(deps.storage, &key, &market)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "lst2x/set_pricing")
+        .add_attribute("asset", key)
+        .add_attribute("enabled", enabled.to_string())
+        .add_attribute("terms_version", market.terms_version.to_string()))
+}
+
 pub fn set_paused(deps: DepsMut, key: String, paused: bool) -> Result<Response, ContractError> {
     let mut market = load_market(deps.storage, &key)?;
     if !paused && market.module_fault {

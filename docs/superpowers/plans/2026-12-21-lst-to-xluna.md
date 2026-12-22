@@ -479,6 +479,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 - Produces:
   - `OwnerMsg::RegisterMarket { asset: AssetRef, adapter: String, pair: String, decimals: u8, pricing: bool, params: MarketParams }`
   - `OwnerMsg::SetLimits { asset: String, params: MarketParams }`
+  - `OwnerMsg::SetPricing { asset: String, enabled: bool }`. Enables or disables sales, so a market registered with `pricing: false` can open later. It always advances `terms_version` and leaves the pause and module fault alone.
   - `MarketParams { swap_tolerance_bps: u16, min_luna_margin_bps: u16, max_rate_age: Option<u64>, keeper_tip: Uint128, abandon_after: u64, min_claim_luna: Uint128, r_max: Decimal, n_val: u32, force_cap: Uint128, force_window: u64 }`
   - `state::Market { asset: AssetRef, adapter: Addr, adapter_code_id: u64, issuer: Addr, pair: Addr, lp: AssetRef, decimals: u8, qualified: Qualifications, params: MarketParams, terms_version: u64, paused: bool, module_fault: bool }`
   - `Qualifications { pricing: bool, holder_redemption: bool, protocol_redemption: bool }`. Plan 1 always stores both redemption flags as `false`; no message in Plan 1 can set them.

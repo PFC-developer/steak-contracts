@@ -169,6 +169,9 @@ fn only_sudo_approves_adapter_code() {
             }
             | OwnerMsg::SetLimits {
                 ..
+            }
+            | OwnerMsg::SetPricing {
+                ..
             },
         )
         | ExecuteMsg::Receive(_)

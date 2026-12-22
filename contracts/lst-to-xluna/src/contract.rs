@@ -176,6 +176,10 @@ pub fn execute_owner(deps: DepsMut, _env: Env, msg: OwnerMsg) -> Result<Response
             asset,
             params,
         } => markets::set_limits(deps, asset, params),
+        OwnerMsg::SetPricing {
+            asset,
+            enabled,
+        } => markets::set_pricing(deps, asset, enabled),
     }
 }
 

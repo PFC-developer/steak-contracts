@@ -249,6 +249,65 @@ fn market_opens_only_when_nothing_blocks_it() {
     assert_eq!(open(&deps).unwrap_err(), ContractError::IntakePaused {});
 }
 
+fn set_pricing(enabled: bool) -> OwnerMsg {
+    OwnerMsg::SetPricing {
+        asset: LST.to_string(),
+        enabled,
+    }
+}
+
+#[test]
+fn market_registered_without_pricing_can_be_enabled() {
+    let (mut deps, env) = setup_unregistered();
+    let mut msg = register_msg(cw20_lst(), "adapter", "pair");
+    if let OwnerMsg::RegisterMarket {
+        pricing,
+        ..
+    } = &mut msg
+    {
+        *pricing = false;
+    }
+    owner(&mut deps, &env, msg).unwrap();
+    owner(&mut deps, &env, pause(false)).unwrap();
+    owner(&mut deps, &env, OwnerMsg::Resume {
+        asset: None,
+    })
+    .unwrap();
+    let open = |deps: &MockDeps| load_open_market(&deps.storage, LST).map(|_| ());
+    assert_eq!(open(&deps).unwrap_err(), ContractError::RouteDisabled {});
+
+    owner(&mut deps, &env, set_pricing(true)).unwrap();
+    open(&deps).unwrap();
+    owner(&mut deps, &env, set_pricing(false)).unwrap();
+    assert_eq!(open(&deps).unwrap_err(), ContractError::RouteDisabled {});
+}
+
+#[test]
+fn set_pricing_changes_only_the_route_and_the_version() {
+    let (mut deps, env) = setup_market();
+    sudo(deps.as_mut(), env.clone(), fault(true)).unwrap();
+    let before = market(&deps, &env);
+    owner(&mut deps, &env, set_pricing(false)).unwrap();
+    let mut expected = before.clone();
+    expected.qualified.pricing = false;
+    expected.terms_version = 2;
+    assert_eq!(market(&deps, &env), expected);
+
+    // Restoring the route does not revive terms signed before it was disabled.
+    sudo(deps.as_mut(), env.clone(), SudoMsg::Owner(set_pricing(true))).unwrap();
+    assert_eq!(market(&deps, &env), Market {
+        terms_version: 3,
+        ..before
+    });
+
+    let unknown = OwnerMsg::SetPricing {
+        asset: "cw20:unknown".to_string(),
+        enabled: true,
+    };
+    let err = owner(&mut deps, &env, unknown).unwrap_err();
+    assert!(matches!(err, ContractError::UnknownMarket { .. }), "{err:?}");
+}
+
 #[test]
 fn owner_cannot_resume_under_fault() {
     let (mut deps, env) = setup_market();

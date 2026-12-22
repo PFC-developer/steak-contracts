@@ -101,6 +101,12 @@ pub enum OwnerMsg {
         asset: String,
         params: MarketParams,
     },
+    /// Set whether pricing is qualified, which enables sales, and advance the terms version.
+    /// Leaves the market's pause as it is.
+    SetPricing {
+        asset: String,
+        enabled: bool,
+    },
 }
 
 #[cw_serde]
