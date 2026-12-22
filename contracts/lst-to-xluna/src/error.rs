@@ -26,6 +26,9 @@ pub enum ContractError {
         asset: String,
     },
 
+    #[error("zero denominator")]
+    ZeroDenominator {},
+
     #[error("duplicate identity: {identity}")]
     DuplicateIdentity {
         identity: String,
