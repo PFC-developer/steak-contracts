@@ -41,6 +41,16 @@ fn tolerance_above_one_hundred_percent_errors() {
 }
 
 #[test]
+fn swap_price_rounds_up_without_losing_range_checks() {
+    // Exact prices stay exact; sub-atom positive prices must not become zero.
+    assert_eq!(swap_belief_price(u(4), u(5)).unwrap(), Decimal::percent(80));
+    assert_eq!(swap_belief_price(u(1), u(1_000_000_000_000_000_001)).unwrap(), Decimal::new(u(1)));
+    assert_eq!(swap_belief_price(MAX, MAX).unwrap(), Decimal::one());
+    assert!(swap_belief_price(MAX, u(1)).is_err());
+    assert_eq!(swap_belief_price(u(1), u(0)).unwrap_err(), ContractError::ZeroDenominator {});
+}
+
+#[test]
 fn min_luna_cap() {
     let n = net_redemption_principal(u(99_500_000)).unwrap();
     assert_eq!(n, u(99_002_500));

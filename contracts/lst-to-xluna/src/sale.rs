@@ -12,7 +12,7 @@ use crate::{
     astroport::{Asset, AssetInfo, Cw20HookMsg, MAX_ALLOWED_SPREAD, PairExecuteMsg},
     error::ContractError,
     markets::load_market,
-    math::{fee_legs_proceeds, overflow, value_bound_ok},
+    math::{fee_legs_proceeds, overflow, swap_belief_price, value_bound_ok},
     pledge::{deposit_msg, query_snapshot},
     quote::{SaleUnavailable::OutOfRange, preview_deposit},
     state::{ACTIVE_OP, ActiveOp, CONFIG, FEE_INVENTORY, Market, POOL_GENERATION},
@@ -33,7 +33,7 @@ pub fn dispatch_swap(
     let ratio = |a, b| {
         Decimal::checked_from_ratio(a, b).map_err(|_| ContractError::SaleUnavailable(OutOfRange))
     };
-    let belief_price = Some(ratio(op.r, sim_return)?);
+    let belief_price = Some(swap_belief_price(op.r, sim_return)?);
     let kept = ratio(op.min_out, sim_return)?;
     let max_spread = Some(Decimal::one().saturating_sub(kept).min(MAX_ALLOWED_SPREAD));
 

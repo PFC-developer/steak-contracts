@@ -146,6 +146,76 @@ fn the_pair_check_is_never_stricter_than_the_bound() {
     }
 }
 
+/// A low-decimal LST against uluna: truncating R / simulation makes Astroport expect
+/// 1,000,000,000,010 instead of 1,000,000,000,001. Even an unchanged quote fails at zero tolerance.
+#[test]
+fn unequal_asset_units_do_not_make_the_pair_reject_a_qualifying_fill() {
+    for asset in [cw20_lst(), native_lst()] {
+        for tolerance in [0, 50] {
+            let (mut deps, env) = setup_open(asset.clone());
+            let key = crate::markets::asset_key(&asset);
+            MARKETS
+                .update(&mut deps.storage, &key, |market| -> Result<_, ContractError> {
+                    let mut market = market.unwrap();
+                    market.decimals = 0;
+                    market.params.swap_tolerance_bps = tolerance;
+                    Ok(market)
+                })
+                .unwrap();
+            let simulated = 1_000_000_000_001;
+            set_pool(&mut deps, pool_of(1_000_000_000_000_000, 1_000_000_000_000_000));
+            set_adapter(&mut deps, "adapter", asset.clone(), simulated, 99_500);
+            set_sale_output(&mut deps, &asset, Some(simulated));
+            let params = ConvertParams {
+                min_xluna: u(1),
+                quoted_luna: u(simulated),
+                ..default_convert()
+            };
+            let res = convert(&mut deps, &env, &asset, 100_000, params).unwrap();
+            let op = ACTIVE_OP.load(&deps.storage).unwrap();
+            let (_, msg, _) = wasm_execute(&res);
+            let (belief, spread) = match &asset {
+                AssetRef::Cw20(_) => {
+                    let Cw20ExecuteMsg::Send {
+                        msg,
+                        ..
+                    } = from_json(msg).unwrap()
+                    else {
+                        panic!("not a send");
+                    };
+                    let Cw20HookMsg::Swap {
+                        belief_price,
+                        max_spread,
+                        ..
+                    } = from_json(msg).unwrap();
+                    (belief_price.unwrap(), max_spread.unwrap())
+                },
+                AssetRef::Native(_) => {
+                    let PairExecuteMsg::Swap {
+                        belief_price,
+                        max_spread,
+                        ..
+                    } = from_json(msg).unwrap();
+                    (belief_price.unwrap(), max_spread.unwrap())
+                },
+            };
+            for output in [op.min_out, u(simulated)] {
+                assert!(
+                    pair_accepts(op.r, output, belief, spread),
+                    "offer={} output={output} belief={belief} spread={spread}",
+                    op.r
+                );
+            }
+            // The permissive advisory price must not weaken the converter's exact floor.
+            credit(&mut deps, &env, "uluna", op.min_out.u128() - 1);
+            assert!(matches!(
+                reply_ok(&mut deps, &env, REPLY_SWAP),
+                Err(ContractError::InsufficientFill { .. })
+            ));
+        }
+    }
+}
+
 #[test]
 fn under_minimum_fill_reverts() {
     let (_, _, res) = swap_pays(99_002_499);

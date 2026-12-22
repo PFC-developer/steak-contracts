@@ -91,6 +91,16 @@ pub fn min_sale_output(f: Uint128, q: Uint128) -> Uint128 {
     f.max(q)
 }
 
+/// Advisory Astroport offer/return price, rounded up to a Decimal atom. Rounding down can make
+/// the pair expect more than the simulation promised and reject a fill at the exact signed floor.
+/// The converter independently enforces that floor against the observed bank balance delta.
+pub fn swap_belief_price(
+    offer: Uint128,
+    simulated_return: Uint128,
+) -> Result<Decimal, ContractError> {
+    Ok(Decimal::new(narrow(mul_div_ceil(offer, Decimal::one().atomics(), simulated_return)?)?))
+}
+
 /// `N`: redemption value net of the LUNA fee.
 pub fn net_redemption_principal(v_r: Uint128) -> Result<Uint128, ContractError> {
     Ok(split_fee(v_r)?.1)

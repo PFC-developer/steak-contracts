@@ -652,7 +652,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
   - `sale::dispatch_swap(market: &Market, op: &ActiveOp, sim_return: Uint128) -> Result<SubMsg, ContractError>`.
     - For CW20: `Cw20ExecuteMsg::Send` to the pair with `Cw20HookMsg::Swap`.
     - For native: `PairExecuteMsg::Swap` with the funds attached.
-    - Always set `belief_price = Decimal::from_ratio(r, sim_return)` and `max_spread = 1 − min_out / sim_return`, capped at Astroport's 0.5. Set `to: None`.
+    - Always set `belief_price = ceil(r × 10^18 / sim_return) / 10^18` and `max_spread = 1 − min_out / sim_return`, capped at Astroport's 0.5. Round the belief price upward so the pair never expects more than the simulation promised; the measured output still enforces `min_out` exactly. Set `to: None`.
     - Use `ReplyOn::Success`.
   - `sale::on_swap_reply(deps, env) -> Result<Response, ContractError>`:
     1. `d = luna_now − luna_before`, using checked subtraction.
