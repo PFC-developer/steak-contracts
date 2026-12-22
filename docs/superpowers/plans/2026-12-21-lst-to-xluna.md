@@ -1,6 +1,6 @@
 # LST to xLUNA Converter Implementation Plan
 
-> **For executors:** Follow the approved Assay brief and the repository execution and review procedure. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For executors:** Follow this plan and the repository execution and review procedure. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `contracts/lst-to-xluna`. Its first deliverable is the swap-only route: a holder sends a supported LST, the contract sells it through Astroport and deposits the LUNA into Pledge, and the holder receives native xLUNA in the same transaction.
 
@@ -12,8 +12,6 @@
 **Tech Stack:** Rust 2021, CosmWasm 1.5 (`cosmwasm-std` 1.5.8 with `stargate`), `cw-storage-plus` 1.2, `cw2` 1.1, `cw20` 1.1, `prost` 0.12, `thiserror` 1. Tests are unit tests with `cosmwasm_std::testing` mocks and a custom querier, following `contracts/hub/src/testing`.
 
 **Spec:** `specs/lst-to-xluna.md` (Draft 1.17, merged to `main` in #23 as `6754e4e`; Draft 1.18 corrects "Issuer readiness" with the findings below). Executors read the spec and this plan together.
-
-**Brief:** None yet. The spec ends "This draft creates no execution briefs." Create the owning brief with `assay:author-brief` before dispatching work; this plan is its scope contract.
 
 ---
 
