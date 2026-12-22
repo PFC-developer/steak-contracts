@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Rehearse the LST to xLUNA converter on a private, throwaway chain.
+
+Starts one Pledge node with the rehearsal chain ID and a full validator roster, then runs the
+compiled converter against the real liquid staking module and the contracts deployed on mainnet:
+the Eris hub with a concentrated Astroport pair, and the bLUNA hub with a stable pair. It checks:
+
+  1. a sale pays the holder exactly the previewed xLUNA, and the converter keeps only its fees;
+  2. a signed minimum one unit too high, and a stale quote, change nothing;
+  3. a converter that fails after the deposit has minted changes nothing;
+  4. running out of gas late in the transaction changes nothing;
+  5. a sale still works, and costs the most gas, with rewards waiting at every validator.
+
+It then restarts the node with rising query gas limits, to find what a quote needs. The usual
+default is 3,000,000.
+
+The node listens on loopback only and its keys and state are deleted afterwards.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("binary", type=Path, help="terrad built from the Pledge release under test")
+parser.add_argument("mainnet", type=Path, help="directory filled by fetch-mainnet-wasm")
+parser.add_argument("artifacts", type=Path, help="directory filled by `just optimize`")
+parser.add_argument("faulty", type=Path, help="converter built to fail its last check after the deposit")
+parser.add_argument("--validators", type=int, default=32, help="validators the pool holds stake with")
+args = parser.parse_args()
+
+CHAIN = "pledgeway-rehearsal-1"
+BLOCK_GAS = 100_000_000  # as on phoenix-1
+LUNA = 1_000_000
+FEE_BPS = 50
+MILLION = 1_000_000
+QUERY_GAS = 100 * MILLION  # enough for any quote; the last step finds what one needs
+
+
+def fee(amount):
+    return amount * FEE_BPS // 10_000
+
+
+def coin(amount, denom="uluna"):
+    return {"denom": denom, "amount": str(amount)}
+
+
+def token(address):
+    return {"token": {"contract_addr": address}}
+
+
+ULUNA = {"native_token": {"denom": "uluna"}}
+
+
+def encode(value):
+    return base64.b64encode(json.dumps(value).encode()).decode()
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Refused(Exception):
+    """A transaction that ran and failed."""
+
+    def __init__(self, tx):
+        super().__init__(tx["log"])
+        self.gas = int(tx["gas_used"])
+
+
+class Node:
+    def __init__(self, binary, home):
+        self.binary, self.home, self.proc = binary.resolve(), home, None
+        self.rpc = port()
+        self.endpoint = f"tcp://127.0.0.1:{self.rpc}"
+        self.wallets = {}
+
+    def cli(self, *cmd):
+        result = subprocess.run([self.binary, *map(str, cmd), "--home", self.home], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"{cmd[:4]}: {result.stderr[-1500:]}")
+        return result.stdout.strip()
+
+    def address(self, raw, kind):
+        return re.search(rf"Bech32 {kind}: (\S+)", self.cli("debug", "addr", raw.hex()))[1]
+
+    def init(self, count):
+        """A genesis with `count` bonded validators, all targets of the pool. Only the first runs,
+        and it holds enough power to commit blocks alone. Nothing earns rewards unless a
+        transaction pays a fee, so every test controls what is pending."""
+        self.cli("init", "rehearsal", "--chain-id", CHAIN)
+        funds = 100_000_000 * LUNA
+        for name in ("owner", "holder", "trader"):
+            self.cli("keys", "add", name, "--keyring-backend", "test", "--output", "json")
+            self.wallets[name] = self.cli("keys", "show", name, "-a", "--keyring-backend", "test")
+            self.cli("genesis", "add-genesis-account", self.wallets[name], f"{funds}uluna")
+
+        path = self.home / "config/genesis.json"
+        genesis = json.loads(path.read_bytes())
+        state = genesis["app_state"]
+        roster, bonded = [], 0
+        for i in range(count):
+            if i:
+                pub = secrets.token_bytes(32)
+            else:
+                pub = base64.b64decode(json.loads(self.cli("comet", "show-validator"))["key"])
+            raw = hashlib.sha256(pub).digest()[:20]
+            operator, consensus = self.address(raw, "Val"), self.address(raw, "Con")
+            stake = (100_000_000 if i == 0 else 100_000) * LUNA
+            bonded += stake
+            shares = f"{stake}.000000000000000000"
+            state["slashing"]["signing_infos"].append({"address": consensus, "validator_signing_info": {
+                "address": consensus, "start_height": "0", "index_offset": "0",
+                "jailed_until": "1970-01-01T00:00:00Z", "tombstoned": False, "missed_blocks_counter": "0"}})
+            state["staking"]["validators"].append({
+                "operator_address": operator,
+                "consensus_pubkey": {"@type": "/cosmos.crypto.ed25519.PubKey", "key": base64.b64encode(pub).decode()},
+                "status": "BOND_STATUS_BONDED", "tokens": str(stake), "delegator_shares": shares,
+                "description": {"moniker": f"validator-{i}"}, "unbonding_height": "0",
+                "unbonding_time": "1970-01-01T00:00:00Z", "min_self_delegation": "1",
+                "commission": {"commission_rates": {"rate": "0", "max_rate": "1", "max_change_rate": "1"},
+                               "update_time": "1970-01-01T00:00:00Z"}})
+            state["staking"]["delegations"].append({
+                "delegator_address": self.wallets["owner"], "validator_address": operator, "shares": shares})
+            roster.append({"validator": operator, "weight": "1"})
+        pool = self.address(hashlib.sha256(b"bonded_tokens_pool").digest()[:20], "Acc")
+        state["bank"]["balances"].append({"address": pool, "coins": [coin(bonded)]})
+        state["bank"]["supply"] = [coin(funds * len(self.wallets) + bonded)]
+
+        module = state["liquidstaking"]
+        module["params"]["max_tracked_validators"] = max(count, module["params"]["max_tracked_validators"])
+        module["revisions"] = [{"version": "1", "first_epoch": "0", "weights": roster}]
+        module["epoch"].update(active_revision="1", eligible=roster)
+        state["mint"]["minter"]["inflation"] = "0.000000000000000000"
+        state["mint"]["params"].update(inflation_max="0.000000000000000000", inflation_min="0.000000000000000000",
+                                       inflation_rate_change="0.000000000000000000")
+        # Some mainnet contracts predate the VM's limit of 100 locals and can no longer be uploaded.
+        # A chain that already holds them still runs them, so load them as existing code.
+        codes = {int(p.stem.split("-")[1]): p.read_bytes() for p in args.mainnet.glob("code-*.wasm")}
+        state["wasm"]["codes"] = [{
+            "code_id": str(code_id), "code_bytes": base64.b64encode(code).decode(), "pinned": False,
+            "code_info": {"code_hash": base64.b64encode(hashlib.sha256(code).digest()).decode(),
+                          "creator": self.wallets["owner"], "instantiate_config": {"permission": "Everybody"}},
+        } for code_id, code in sorted(codes.items())]
+        state["wasm"]["sequences"] = [
+            {"id_key": base64.b64encode(b"\x04" + key).decode(), "value": str(value)}
+            for key, value in ((b"lastCodeId", max(codes) + 1), (b"lastContractId", 1))]
+        # The other validators never sign. Keep them from being jailed.
+        state["slashing"]["params"]["signed_blocks_window"] = "100000"
+        genesis["consensus"]["params"]["block"].update(max_gas=str(BLOCK_GAS), max_bytes="1000000")
+        genesis["consensus"]["params"]["evidence"]["max_bytes"] = "100000"
+        path.write_text(json.dumps(genesis))
+        self.validators = [r["validator"] for r in roster]
+
+        config = self.home / "config/config.toml"
+        config.write_text(config.read_text().replace('timeout_commit = "5s"', 'timeout_commit = "300ms"')
+                          .replace('pprof_laddr = "localhost:6060"', 'pprof_laddr = ""'))
+
+    def start(self, query_gas):
+        self.log = self.home / "node.log"
+        with self.log.open("w") as log:
+            self.proc = subprocess.Popen(
+                [self.binary, "start", "--home", self.home, "--rpc.laddr", self.endpoint,
+                 "--p2p.laddr", f"tcp://127.0.0.1:{port()}", "--p2p.pex=false", "--api.enable=false",
+                 "--grpc.enable=false", "--grpc-web.enable=false", "--minimum-gas-prices", "0uluna",
+                 "--wasm.query_gas_limit", str(query_gas)],
+                stdout=log, stderr=log)
+        first = self.wait(lambda: self.height() + 2)
+        self.wait(lambda: self.height() >= first)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            self.proc.wait(30)
+
+    def get(self, path):
+        with urlopen(f"http://127.0.0.1:{self.rpc}/{path}", timeout=4) as response:
+            return json.load(response).get("result")
+
+    def wait(self, check):
+        until = time.monotonic() + 90
+        while time.monotonic() < until and self.proc.poll() is None:
+            try:
+                if value := check():
+                    return value
+            except (URLError, TimeoutError):
+                pass
+            time.sleep(0.1)
+        raise RuntimeError(self.log.read_text()[-3000:])
+
+    def height(self):
+        return int(self.get("status")["sync_info"]["latest_block_height"])
+
+    def tx(self, sender, *cmd, gas=BLOCK_GAS, fees=0):
+        """Send a transaction and return its result once included."""
+        sent = json.loads(self.cli("tx", *cmd, "--from", sender, "--keyring-backend", "test", "--chain-id", CHAIN,
+                                   "--node", self.endpoint, "--gas", gas, "--fees", f"{fees}uluna", "-y", "-o", "json"))
+        if sent["code"]:
+            raise RuntimeError(sent["raw_log"])
+        done = self.wait(lambda: self.get(f"tx?hash=0x{sent['txhash']}"))
+        result = done["tx_result"]
+        if result["code"]:
+            raise Refused(result)
+        result["height"] = int(done["height"])
+        return result
+
+    def execute(self, sender, contract, msg, funds=0, **options):
+        amount = ["--amount", f"{funds}uluna"] if funds else []
+        return self.tx(sender, "wasm", "execute", contract, json.dumps(msg), *amount, **options)
+
+    def store(self, path):
+        return int(attribute(self.tx("owner", "wasm", "store", path), "store_code", "code_id"))
+
+    def create(self, code_id, msg):
+        result = self.tx("owner", "wasm", "instantiate", code_id, json.dumps(msg), "--label", "rehearsal", "--no-admin")
+        return attribute(result, "instantiate", "_contract_address")
+
+    def query(self, *cmd):
+        return json.loads(self.cli("q", *cmd, "--node", self.endpoint, "-o", "json"))
+
+    def smart(self, contract, msg):
+        return self.query("wasm", "contract-state", "smart", contract, json.dumps(msg))["data"]
+
+    def balance(self, address, denom):
+        rows = self.query("bank", "balances", address)["balances"]
+        return next((int(row["amount"]) for row in rows if row["denom"] == denom), 0)
+
+    def pool(self):
+        return self.query("liquidstaking", "pool")
+
+
+def attribute(result, event, key):
+    """The first value of `key` among events of this type."""
+    for e in result["events"]:
+        if e["type"] == event:
+            for a in e["attributes"]:
+                if a["key"] == key:
+                    return a["value"]
+    raise KeyError(f"{event}.{key}")
+
+
+class Market:
+    """One LST, sold by one converter."""
+
+    def __init__(self, node, name, converter, asset, pair, issuer):
+        self.node, self.name, self.converter = node, name, converter
+        self.asset, self.pair, self.issuer = asset, pair, issuer
+        self.key = f"cw20:{asset}"
+
+    def quote(self, amount):
+        quote = self.node.smart(self.converter, {
+            "quote": {"asset": self.key, "amount": str(amount), "route": "swap_only"}})
+        assert quote["sale"]["available"], f"{self.name}: {quote['sale']['reason']}"
+        return quote
+
+    def convert(self, amount, quote, min_xluna=None, **options):
+        terms = {"route": "swap_only", "min_xluna": str(min_xluna or quote["previewed_x"]), "min_luna": None,
+                 "quoted_luna": quote["quoted_luna"], "deadline_height": self.node.height() + 1_000,
+                 "expected_terms_version": quote["terms_version"]}
+        return self.node.execute("holder", self.asset, {"send": {
+            "contract": self.converter, "amount": str(amount), "msg": encode({"convert": terms})}}, **options)
+
+    def held(self, address):
+        return int(self.node.smart(self.asset, {"balance": {"address": address}})["balance"])
+
+    def snapshot(self):
+        """Everything a conversion can move, and all of the converter's state."""
+        node, holder = self.node, self.node.wallets["holder"]
+        pool = node.pool()
+        state = {
+            "bank": {who: node.query("bank", "balances", who)["balances"]
+                     for who in (holder, self.converter, self.pair, pool["delegator_address"])},
+            "lst": {who: self.held(who) for who in (holder, self.converter, self.pair)},
+            "pool": pool,
+            "xluna": node.query("bank", "total-supply-of", "uxluna"),
+            "delegations": node.query("staking", "delegations", pool["delegator_address"], "--page-limit", "200"),
+            "converter": node.query("wasm", "contract-state", "all", self.converter, "--limit", "200"),
+            "pair": node.query("wasm", "contract-state", "all", self.pair, "--limit", "200"),
+        }
+        for part in ("delegations", "converter", "pair"):
+            assert not state[part]["pagination"].get("next_key"), f"{part} needs more than one page"
+        return state
+
+    def assert_sells(self, amount):
+        """A sale pays exactly what was previewed, and only fees stay behind."""
+        node, holder = self.node, self.node.wallets["holder"]
+        watch = [(holder, "uxluna"), (self.converter, "uluna"), (self.converter, "uxluna")]
+        before = {k: node.balance(*k) for k in watch}
+        lst = {who: self.held(who) for who in (holder, self.converter)}
+        pool = node.pool()
+        quote = self.quote(amount)
+        result = self.convert(amount, quote)
+        gained = {k: node.balance(*k) - before[k] for k in watch}
+
+        event = lambda key: attribute(result, "wasm-lst2x/converted", key)
+        d, x = int(event("d")), int(event("x"))
+        h, m = fee(amount), fee(d)
+        assert (int(event("h")), int(event("m")), int(event("p"))) == (h, m, d - m), result
+        assert d == int(quote["quoted_luna"]) and x == int(quote["previewed_x"]), (quote, d, x)
+        assert gained == {(holder, "uxluna"): x, (self.converter, "uluna"): m, (self.converter, "uxluna"): 0}, gained
+        assert lst[holder] - self.held(holder) == amount
+        assert self.held(self.converter) - lst[self.converter] == h
+        after = node.pool()
+        assert int(after["supply"]) - int(pool["supply"]) == x, (pool, after)
+        books = node.smart(self.converter, {"balances": {}})
+        assert not books["deficit"] and all(c["amount"] == "0" for c in books["unassigned"]), books
+        return {"sold": amount, "luna": d, "xluna": x, "gas": int(result["gas_used"]),
+                "percent_of_redemption": round(100 * d / int(quote["issuer_value"]), 2)}
+
+    def assert_refused(self, reason, amount, quote, **options):
+        """The transaction fails for this reason and leaves no trace."""
+        before = self.snapshot()
+        try:
+            self.convert(amount, quote, **options)
+        except Refused as refusal:
+            assert re.search(reason, str(refusal)), refusal
+            after = self.snapshot()
+            assert after == before, {k: (before[k], after[k]) for k in before if before[k] != after[k]}
+            return {"gas": refusal.gas, "error": str(refusal)[:200]}
+        raise AssertionError(f"accepted, expected: {reason}")
+
+
+def deploy(node):
+    """Set up the pool, issuers, pairs, adapters and converters."""
+    local = {name: node.store(args.artifacts / f"{name}.wasm")
+             for name in ("pfc_lst_to_xluna", "pfc_lst_adapter_eris", "pfc_lst_adapter_steak")}
+    faulty = node.store(args.faulty)
+    owner, holder = node.wallets["owner"], node.wallets["holder"]
+
+    # Each deposit goes to the validator furthest below its target, so this opens every position.
+    for _ in node.validators:
+        node.tx("trader", "liquidstaking", "deposit", f"{1_000 * LUNA}uluna", "1")
+
+    registry = node.create(3109, {"owner": owner})
+    node.execute("owner", registry, {"add": {"native_coins": [["uluna", 6]]}})
+    pair_config = {"maker_fee_bps": 0, "is_disabled": False, "is_generator_disabled": True, "permissioned": False}
+    factory = node.create(3108, {
+        "pair_configs": [
+            {"code_id": 4101, "pair_type": {"custom": "concentrated"}, "total_fee_bps": 0, **pair_config},
+            {"code_id": 428, "pair_type": {"stable": {}}, "total_fee_bps": 5, **pair_config}],
+        "token_code_id": 69, "fee_address": None, "generator_address": None, "owner": owner,
+        "whitelist_code_id": 0, "coin_registry_address": registry, "tracker_config": None})
+
+    hub = {"owner": owner, "decimals": 6, "epoch_period": 259_200, "unbond_period": 1_814_400,
+           "validators": node.validators[:10]}  # the live hubs use ten and seven
+    eris = node.create(2726, {
+        **hub, "cw20_code_id": 12, "name": "Amplified LUNA", "symbol": "ampLUNA",
+        "protocol_fee_contract": owner, "protocol_reward_fee": "0.08", "delegation_strategy": None,
+        "vote_operator": None})
+    bluna = node.create(3116, {
+        **hub, "cw20_code_id": 88, "name": "boneLuna", "symbol": "bLUNA", "denom": "uluna",
+        "fee_account_type": "Wallet", "fee_account": owner, "fee_amount": "0.1", "max_fee_amount": "0.1",
+        "label": None, "marketing": None, "dust_collector": None})
+
+    amount = 1_000_000 * LUNA
+    for sender in ("owner", "holder"):
+        node.execute(sender, eris, {"bond": {"receiver": None}}, amount)
+        node.execute(sender, bluna, {"bond": {"receiver": None, "exec_msg": None}}, amount)
+    # Lift ampLUNA to the live rate of about 2.5.
+    node.execute("owner", eris, {"update_config": {"allow_donations": True}})
+    node.execute("owner", eris, {"donate": {}}, 3_000_000 * LUNA)
+
+    markets = {}
+    for name, issuer, field, adapter, kind, params, price in (
+            ("ampLUNA", eris, "stake_token", "pfc_lst_adapter_eris", {"custom": "concentrated"},
+             {"amp": "500", "gamma": "0.01", "mid_fee": "0.0003", "out_fee": "0.0045", "fee_gamma": "0.3",
+              "repeg_profit_threshold": "0.00000001", "min_price_scale_delta": "0.0000055", "price_scale": "2.5",
+              "ma_half_time": 600, "track_asset_balances": False}, 2.5),
+            ("bLUNA", bluna, "steak_token", "pfc_lst_adapter_steak", {"stable": {}}, {"amp": 100}, 1)):
+        asset = node.smart(issuer, {"config": {}})[field]
+        infos = [ULUNA, token(asset)]
+        node.execute("owner", factory, {"create_pair": {
+            "pair_type": kind, "asset_infos": infos, "init_params": encode(params)}})
+        pair = node.smart(factory, {"pair": {"asset_infos": infos}})["contract_addr"]
+        lst = 400_000 * LUNA
+        luna = int(lst * price)
+        node.execute("owner", asset, {"increase_allowance": {"spender": pair, "amount": str(lst)}})
+        node.execute("owner", pair, {"provide_liquidity": {
+            "assets": [{"info": ULUNA, "amount": str(luna)}, {"info": token(asset), "amount": str(lst)}],
+            "slippage_tolerance": "0.5"}}, luna)
+        # A converter accepts an adapter for one market only, so each gets its own.
+        markets[name] = {"asset": asset, "pair": pair, "issuer": issuer,
+                         "adapters": [node.create(local[adapter], {"hub": issuer, "token": asset}) for _ in range(2)],
+                         "code": local[adapter]}
+
+    pool = node.pool()
+    out = {}
+    for variant, converter_code in (("real", local["pfc_lst_to_xluna"]), ("faulty", faulty)):
+        converter = node.create(converter_code, {
+            "owner": owner, "ownership_accept_window": 1_000, "treasury": owner, "governance": owner,
+            "astroport_factory": factory, "min_pool_backing": str(1_000 * LUNA),
+            "pledge": {"bond_denom": "uluna", "receipt_denom": "uxluna",
+                       "delegator_address": pool["delegator_address"]},
+            "approved_adapters": [{"code_id": m["code"], "version": "0.1.0"} for m in markets.values()]})
+        node.execute("owner", converter, {"owner": {"resume": {"asset": None}}})
+        for name, m in markets.items():
+            node.execute("owner", converter, {"owner": {"register_market": {
+                "asset": {"cw20": m["asset"]}, "adapter": m["adapters"][variant == "faulty"], "pair": m["pair"],
+                "decimals": 6, "pricing": True, "params": {
+                    "swap_tolerance_bps": 50, "min_luna_margin_bps": 10, "max_rate_age": None, "keeper_tip": "0",
+                    "abandon_after": 15_552_000, "min_claim_luna": "1340000", "r_max": "1.2", "n_val": 32,
+                    "force_cap": "0", "force_window": 1}}}})
+            node.execute("owner", converter, {"owner": {"resume": {"asset": f"cw20:{m['asset']}"}}})
+            out[variant, name] = Market(node, name, converter, m["asset"], m["pair"], m["issuer"])
+    return out
+
+
+def rehearse(node):
+    markets = deploy(node)
+    report = {"validators": len(node.validators)}
+    amount = 1_000 * LUNA
+    for name in ("ampLUNA", "bLUNA"):
+        real, faulty = markets["real", name], markets["faulty", name]
+        checks = report[name] = {"sale": real.assert_sells(amount)}
+
+        quote = real.quote(amount)
+        high = int(quote["previewed_x"]) + 1
+        checks["minimum one too high"] = real.assert_refused("minimum", amount, quote, min_xluna=high)
+
+        checks["failure after the deposit"] = faulty.assert_refused(
+            "forced after minting [1-9]", amount, faulty.quote(amount))
+        # Most of the gas is spent by the last reply, so this stops after the deposit.
+        checks["out of gas"] = real.assert_refused(
+            "out of gas", amount, quote, gas=checks["failure after the deposit"]["gas"] - 1)
+
+        # Someone sells first, taking the price below what the holder signed.
+        node.execute("owner", real.asset, {"send": {"contract": real.pair, "amount": str(100_000 * LUNA), "msg": encode(
+            {"swap": {"belief_price": None, "max_spread": "0.5", "to": None}})}})
+        checks["stale quote"] = real.assert_refused("less than|below", amount, quote)
+        node.execute("owner", real.pair, {"swap": {
+            "offer_asset": {"info": ULUNA, "amount": str(int(quote["quoted_luna"]) * 100)},
+            "belief_price": None, "max_spread": "0.5", "to": None}}, int(quote["quoted_luna"]) * 100)
+
+        # The deposit must collect these before it prices.
+        pay_rewards(node)
+        backing = int(node.pool()["backing"])
+        checks["sale with rewards waiting"] = sale = real.assert_sells(amount)
+        compounded = int(node.pool()["backing"]) - backing - (sale["luna"] - fee(sale["luna"]))
+        assert compounded > 0, compounded
+        sale["rewards_compounded"] = compounded
+    report["quote_query_gas"] = {name: quote_gas(node, markets["real", name], amount) for name in ("ampLUNA", "bLUNA")}
+    return report
+
+
+def pay_rewards(node):
+    """Pay a large fee, which becomes rewards waiting at every validator."""
+    node.tx("trader", "bank", "send", "trader", node.wallets["trader"], "1uluna", fees=100_000 * LUNA)
+    node.wait(lambda h=node.height() + 3: node.height() >= h)
+
+
+def quote_gas(node, market, amount):
+    """The lowest query gas limit, in whole millions, that answers a quote with rewards waiting."""
+    pay_rewards(node)
+    low, high = 0, 32
+    while high - low > 1:
+        limit = (low + high) // 2
+        node.stop()
+        node.start(limit * MILLION)
+        try:
+            market.quote(amount)
+            high = limit
+        except RuntimeError as error:
+            assert "out of gas" in str(error), error
+            low = limit
+    node.stop()
+    node.start(QUERY_GAS)
+    return high * MILLION
+
+
+with tempfile.TemporaryDirectory() as directory:
+    node = Node(args.binary, Path(directory))
+    try:
+        node.init(args.validators)
+        node.start(QUERY_GAS)
+        print(json.dumps(rehearse(node), indent=2))
+    finally:
+        node.stop()
