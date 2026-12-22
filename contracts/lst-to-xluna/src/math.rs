@@ -48,18 +48,13 @@ fn narrow(value: Uint256) -> Result<Uint128, ContractError> {
     Uint128::try_from(value).map_err(|e| ContractError::Std(e.into()))
 }
 
-fn overflow(e: OverflowError) -> ContractError {
+pub fn overflow(e: OverflowError) -> ContractError {
     ContractError::Std(e.into())
 }
 
 /// `10,000 − bps`, or an error above 100%.
 fn less_bps(bps: u16) -> Result<Uint128, ContractError> {
     Uint128::new(BPS).checked_sub(Uint128::from(bps)).map_err(overflow)
-}
-
-/// `a / b` as a `Decimal`, rounded up.
-pub fn ratio_ceil(a: Uint128, b: Uint128) -> Result<Decimal, ContractError> {
-    Ok(Decimal::new(narrow(mul_div_ceil(a, Decimal::one().atomics(), b)?)?))
 }
 
 /// Split an amount into the fee, rounded down, and the rest.

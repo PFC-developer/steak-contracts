@@ -147,6 +147,15 @@ pub enum ContractError {
         reason: String,
     },
 
+    #[error("the deposit minted no xLUNA")]
+    ZeroMint {},
+
+    #[error("the Pledge pool could not be read after the deposit")]
+    PoolQueryFailed {},
+
+    #[error("the xLUNA minted is worth less than 99.99% of the principal")]
+    ValueBoundFailed {},
+
     #[error("unexpected reply {id}")]
     UnknownReply {
         id: u64,

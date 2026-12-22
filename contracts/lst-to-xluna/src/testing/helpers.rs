@@ -21,6 +21,8 @@ use crate::{
         OwnerMsg, PledgePin, RouteMode, SudoMsg,
     },
     pledge::{Epoch, PoolSnapshot, PreviewOutcome},
+    sale::{REPLY_DEPOSIT, REPLY_SWAP},
+    state::ACTIVE_OP,
 };
 
 pub type MockDeps = OwnedDeps<MockStorage, MockApi, MockQuerier>;
@@ -160,7 +162,7 @@ fn pair_info(pair: &str, asset_infos: Vec<AssetInfo>) -> PairInfo {
     PairInfo {
         asset_infos,
         contract_addr: pair.to_string(),
-        liquidity_token: format!("{pair}_lp"),
+        liquidity_token: "lp_token".to_string(),
     }
 }
 
@@ -320,4 +322,24 @@ pub fn reply_ok(deps: &mut MockDeps, env: &Env, id: u64) -> Result<Response, Con
 pub fn credit(deps: &mut MockDeps, env: &Env, denom: &str, amount: u128) {
     let key = (env.contract.address.to_string(), denom.to_string());
     *deps.querier.bank.entry(key).or_default() += Uint128::new(amount);
+}
+
+/// Run a whole sale: the pair pays `luna`, then Pledge mints `minted` and reports `pool_after`.
+pub fn run_sale(
+    deps: &mut MockDeps,
+    env: &Env,
+    asset: &AssetRef,
+    amount: u128,
+    params: ConvertParams,
+    (luna, minted, pool_after): (u128, u128, PoolSnapshot),
+) -> Result<Response, ContractError> {
+    convert(deps, env, asset, amount, params)?;
+    credit(deps, env, "uluna", luna);
+    reply_ok(deps, env, REPLY_SWAP)?;
+    let p = ACTIVE_OP.load(&deps.storage).unwrap().p;
+    let key = (env.contract.address.to_string(), "uluna".to_string());
+    *deps.querier.bank.get_mut(&key).unwrap() -= p;
+    credit(deps, env, "uxluna", minted);
+    set_pool(deps, pool_after);
+    reply_ok(deps, env, REPLY_DEPOSIT)
 }

@@ -2,7 +2,8 @@
 //! `reply_on_success` submessage in one transaction, so any error returns the holder's LST.
 
 use cosmwasm_std::{
-    Coin, Decimal, DepsMut, Env, Response, StdResult, SubMsg, Uint128, WasmMsg, to_json_binary,
+    BankMsg, Coin, Decimal, DepsMut, Env, Event, Response, StdResult, SubMsg, Uint128, WasmMsg,
+    to_json_binary,
 };
 use cw20::Cw20ExecuteMsg;
 use pfc_lst_adapter::AssetRef;
@@ -11,10 +12,10 @@ use crate::{
     astroport::{Asset, AssetInfo, Cw20HookMsg, MAX_ALLOWED_SPREAD, PairExecuteMsg},
     error::ContractError,
     markets::load_market,
-    math::{fee_legs_proceeds, ratio_ceil},
-    pledge::deposit_msg,
-    quote::preview_deposit,
-    state::{ACTIVE_OP, ActiveOp, CONFIG, Market},
+    math::{fee_legs_proceeds, overflow, value_bound_ok},
+    pledge::{deposit_msg, query_snapshot},
+    quote::{SaleUnavailable::OutOfRange, preview_deposit},
+    state::{ACTIVE_OP, ActiveOp, CONFIG, FEE_INVENTORY, Market, POOL_GENERATION},
 };
 
 pub const REPLY_SWAP: u64 = 1;
@@ -22,17 +23,18 @@ pub const REPLY_DEPOSIT: u64 = 2;
 
 /// Sell `op.r` through the market's pair.
 ///
-/// The measured output decides whether the sale stands. The pair's own check must never be
-/// stricter, or it would refuse sales that qualify, so both parameters round in the sale's favor.
-/// Both are always set, because the pair's default allows only 0.5%.
+/// The measured output decides whether the sale stands. The pair's own check is advisory, but its
+/// default allows only 0.5%, so both of its parameters are always set, to match `op.min_out`.
 pub fn dispatch_swap(
     market: &Market,
     op: &ActiveOp,
     sim_return: Uint128,
 ) -> Result<SubMsg, ContractError> {
-    let belief_price = Some(ratio_ceil(op.r, sim_return)?);
-    let kept = Decimal::checked_from_ratio(op.min_out, sim_return)
-        .map_err(|_| ContractError::ZeroDenominator {})?;
+    let ratio = |a, b| {
+        Decimal::checked_from_ratio(a, b).map_err(|_| ContractError::SaleUnavailable(OutOfRange))
+    };
+    let belief_price = Some(ratio(op.r, sim_return)?);
+    let kept = ratio(op.min_out, sim_return)?;
     let max_spread = Some(Decimal::one().saturating_sub(kept).min(MAX_ALLOWED_SPREAD));
 
     let msg = match &market.asset {
@@ -137,4 +139,58 @@ pub fn on_swap_reply(deps: DepsMut, env: Env) -> Result<Response, ContractError>
     let deposit =
         deposit_msg(converter, converter, p, op.min_xluna, env.block.height + 1, &op.operation_id);
     Ok(Response::new().add_submessage(SubMsg::reply_on_success(deposit, REPLY_DEPOSIT)))
+}
+
+/// Verify the mint, pay all of it to the holder and book the fees.
+pub fn on_deposit_reply(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
+    let op = load_op(&deps, REPLY_DEPOSIT)?;
+    let config = CONFIG.load(deps.storage)?;
+
+    let receipt = &config.pledge.receipt_denom;
+    let held = deps.querier.query_balance(&env.contract.address, receipt)?.amount;
+    let x = held.saturating_sub(op.xluna_before);
+    if x.is_zero() {
+        return Err(ContractError::ZeroMint {});
+    }
+    if x < op.min_xluna {
+        return Err(ContractError::BelowMinXluna {
+            min: op.min_xluna,
+            actual: x,
+        });
+    }
+    let pool = query_snapshot(&deps.querier, &config.pledge, &env)
+        .map_err(|_| ContractError::PoolQueryFailed {})?;
+    if !value_bound_ok(x, pool.b_safe, pool.supply, op.p)? {
+        return Err(ContractError::ValueBoundFailed {});
+    }
+
+    let mut fees = FEE_INVENTORY.may_load(deps.storage, &op.asset_key)?.unwrap_or_default();
+    fees.lst = fees.lst.checked_add(op.h).map_err(overflow)?;
+    fees.luna = fees.luna.checked_add(op.m).map_err(overflow)?;
+    FEE_INVENTORY.save(deps.storage, &op.asset_key, &fees)?;
+    let generation = POOL_GENERATION.may_load(deps.storage)?.unwrap_or_default() + 1;
+    POOL_GENERATION.save(deps.storage, &generation)?;
+    ACTIVE_OP.remove(deps.storage);
+
+    let payout = BankMsg::Send {
+        to_address: op.holder.to_string(),
+        amount: vec![Coin {
+            denom: receipt.clone(),
+            amount: x,
+        }],
+    };
+    let event = Event::new("lst2x/converted")
+        .add_attribute("op_id", op.id.to_string())
+        .add_attribute("asset", op.asset_key)
+        .add_attribute("holder", op.holder)
+        .add_attribute("route", "swap")
+        .add_attribute("input", op.h.checked_add(op.r).map_err(overflow)?)
+        .add_attribute("h", op.h)
+        .add_attribute("r", op.r)
+        .add_attribute("d", op.m.checked_add(op.p).map_err(overflow)?)
+        .add_attribute("m", op.m)
+        .add_attribute("p", op.p)
+        .add_attribute("x", x)
+        .add_attribute("operation_id", op.operation_id);
+    Ok(Response::new().add_message(payout).add_event(event))
 }

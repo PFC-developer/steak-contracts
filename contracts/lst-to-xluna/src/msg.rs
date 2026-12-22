@@ -1,9 +1,9 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Decimal, Uint128};
+use cosmwasm_std::{Coin, Decimal, Uint128};
 use cw20::Cw20ReceiveMsg;
 use pfc_lst_adapter::{AssetRef, RateUpdateResponse};
 
-use crate::state::{Config, Market, Ownership};
+use crate::state::{Config, FeeInventory, Market, Ownership};
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -157,7 +157,12 @@ pub enum QueryMsg {
         amount: Uint128,
         route: RouteMode,
     },
+    /// Fees held, and bank balances nothing accounts for. Response: `BalancesResponse`
+    Balances {},
 }
+
+#[cw_serde]
+pub struct MigrateMsg {}
 
 /// The routes a holder allows.
 #[cw_serde]
@@ -240,4 +245,16 @@ pub struct MarketResponse {
     pub market: Market,
     /// The version a holder signs.
     pub terms_version: u64,
+}
+
+/// Bank balances only: CW20 LSTs appear in `per_market` but not in `holdings`.
+#[cw_serde]
+pub struct BalancesResponse {
+    pub per_market: Vec<(String, FeeInventory)>,
+    /// uluna, uxluna and each bank LST.
+    pub holdings: Vec<Coin>,
+    /// Holdings beyond the recorded fees, such as direct transfers.
+    pub unassigned: Vec<Coin>,
+    /// Whether any holding is below the recorded fees.
+    pub deficit: bool,
 }

@@ -1,13 +1,13 @@
 use cosmwasm_std::{
     Binary, Deps, DepsMut, Env, MessageInfo, Reply, Response, Storage, entry_point, to_json_binary,
 };
-use cw2::set_contract_version;
+use cw2::{ensure_from_older_version, set_contract_version};
 
 use crate::{
     chain::assert_chain,
     error::ContractError,
     intake, markets,
-    msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, QueryMsg, SudoMsg},
+    msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, MigrateMsg, OwnerMsg, QueryMsg, SudoMsg},
     ownership, queries, quote, sale,
     state::{
         ACTIVE_OP, APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER,
@@ -88,6 +88,7 @@ pub fn execute(
 pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
     match msg.id {
         sale::REPLY_SWAP => sale::on_swap_reply(deps, env),
+        sale::REPLY_DEPOSIT => sale::on_deposit_reply(deps, env),
         id => Err(ContractError::UnknownReply {
             id,
         }),
@@ -120,6 +121,22 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
     }
 }
 
+/// Move to newer code on the same chain, leaving all state as it is.
+#[entry_point]
+pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+    assert_chain(&env)?;
+    if ACTIVE_OP.exists(deps.storage) {
+        return Err(ContractError::OperationInProgress {});
+    }
+    // Refuses another contract's state and any downgrade.
+    let from = ensure_from_older_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "lst2x/migrate")
+        .add_attribute("from", from.to_string())
+        .add_attribute("to", CONTRACT_VERSION))
+}
+
 #[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractError> {
     let res = match msg {
@@ -132,6 +149,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
             amount,
             route,
         } => to_json_binary(&quote::quote(deps, env, asset, amount, route)?),
+        QueryMsg::Balances {} => to_json_binary(&queries::balances(deps, env)?),
     };
     Ok(res?)
 }

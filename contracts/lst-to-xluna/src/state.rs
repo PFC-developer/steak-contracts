@@ -20,6 +20,11 @@ pub const MARKETS: Map<&str, Market> = Map::new("markets");
 pub const ACTIVE_OP: Item<ActiveOp> = Item::new("active_op");
 /// ID of the last conversion started.
 pub const OP_SEQ: Item<u64> = Item::new("op_seq");
+/// Fees kept from each market, by market key.
+pub const FEE_INVENTORY: Map<&str, FeeInventory> = Map::new("fee_inventory");
+/// Advances whenever the converter proves the Pledge pool open, which voids older observations of
+/// a closed pool.
+pub const POOL_GENERATION: Item<u64> = Item::new("pool_generation");
 
 #[cw_serde]
 pub struct Config {
@@ -94,4 +99,13 @@ pub struct ActiveOp {
     pub p: Uint128,
     /// Pledge's idempotency key for the deposit.
     pub operation_id: String,
+}
+
+#[cw_serde]
+#[derive(Default)]
+pub struct FeeInventory {
+    /// Units of the market's LST.
+    pub lst: Uint128,
+    /// uluna.
+    pub luna: Uint128,
 }
