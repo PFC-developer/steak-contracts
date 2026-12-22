@@ -1,5 +1,8 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::Uint128;
+use cosmwasm_std::{Decimal, Uint128};
+use pfc_lst_adapter::AssetRef;
+
+use crate::state::{Config, Market, Ownership};
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -52,10 +55,48 @@ pub enum OwnerMsg {
     Pause {
         asset: Option<String>,
     },
-    /// Undo the matching `Pause`.
+    /// Undo the matching `Pause`. A market cannot resume while its module fault is set.
     Resume {
         asset: Option<String>,
     },
+    /// Add a market, which starts paused.
+    RegisterMarket {
+        asset: AssetRef,
+        adapter: String,
+        /// The Astroport pair of the asset and uluna.
+        pair: String,
+        decimals: u8,
+        /// Whether pricing is qualified, which enables sales.
+        pricing: bool,
+        params: MarketParams,
+    },
+    /// Replace a market's parameters and advance its terms version.
+    SetLimits {
+        asset: String,
+        params: MarketParams,
+    },
+}
+
+#[cw_serde]
+pub struct MarketParams {
+    /// How far below the signed quote a sale may fill.
+    pub swap_tolerance_bps: u16,
+    pub min_luna_margin_bps: u16,
+    /// Oldest acceptable issuer rate, in seconds. Unused for issuers priced from live state.
+    pub max_rate_age: Option<u64>,
+    /// uluna.
+    pub keeper_tip: Uint128,
+    /// Seconds.
+    pub abandon_after: u64,
+    /// Least principal, in uluna, a conversion may deposit.
+    pub min_claim_luna: Uint128,
+    /// Highest expected uluna per uxluna, which sizes `min_claim_luna`.
+    pub r_max: Decimal,
+    /// Most validator positions that can add rounding loss, which sizes `min_claim_luna`.
+    pub n_val: u32,
+    pub force_cap: Uint128,
+    /// Blocks.
+    pub force_window: u64,
 }
 
 /// Only the chain can send these, through a governance proposal.
@@ -74,4 +115,28 @@ pub enum SudoMsg {
         faulty: bool,
     },
     Owner(OwnerMsg),
+}
+
+#[cw_serde]
+pub enum QueryMsg {
+    /// Response: `ConfigResponse`
+    Config {},
+    /// `asset` is a market key: `cw20:<address>` or `native:<denom>`. Response: `MarketResponse`
+    Market {
+        asset: String,
+    },
+}
+
+#[cw_serde]
+pub struct ConfigResponse {
+    pub config: Config,
+    pub ownership: Ownership,
+    pub approved_adapters: Vec<ApprovedAdapter>,
+}
+
+#[cw_serde]
+pub struct MarketResponse {
+    pub market: Market,
+    /// The version a holder signs.
+    pub terms_version: u64,
 }

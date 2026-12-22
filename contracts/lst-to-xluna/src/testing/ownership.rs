@@ -163,6 +163,12 @@ fn only_sudo_approves_adapter_code() {
             }
             | OwnerMsg::Resume {
                 ..
+            }
+            | OwnerMsg::RegisterMarket {
+                ..
+            }
+            | OwnerMsg::SetLimits {
+                ..
             },
         ) => true,
     };

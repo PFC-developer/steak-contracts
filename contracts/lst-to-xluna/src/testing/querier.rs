@@ -1,8 +1,9 @@
 use std::{cell::Cell, collections::HashMap};
 
 use cosmwasm_std::{
-    Addr, Binary, Coin, ContractResult, Empty, Querier, QuerierResult, QueryRequest, SystemError,
-    SystemResult, Uint128, from_json, to_json_binary,
+    BalanceResponse, BankQuery, Binary, ContractInfoResponse, ContractResult, Empty, Querier,
+    QuerierResult, QueryRequest, SystemError, SystemResult, Uint128, WasmQuery, coin, from_json,
+    to_json_binary,
 };
 use prost::Message;
 
@@ -117,38 +118,71 @@ impl MockPledge {
     }
 }
 
-type SmartHandler = Box<dyn Fn(&Binary) -> QuerierResult>;
+/// A contract's answers to smart queries.
+pub type SmartHandler = Box<dyn Fn(&Binary) -> QuerierResult>;
 
-/// Chain state served to the converter. Each query is unsupported until the task that needs it
-/// adds a handler.
-#[allow(dead_code)]
+/// Chain state served to the converter. Anything absent is an error.
 #[derive(Default)]
 pub struct MockQuerier {
-    pub bank: HashMap<Addr, Vec<Coin>>,
-    /// Keyed by (token, holder).
-    pub cw20_balances: HashMap<(Addr, Addr), Uint128>,
-    pub wasm_smart: HashMap<Addr, SmartHandler>,
-    pub contract_code_ids: HashMap<Addr, u64>,
+    /// Keyed by (address, denom).
+    pub bank: HashMap<(String, String), Uint128>,
+    pub wasm_smart: HashMap<String, SmartHandler>,
+    pub contract_code_ids: HashMap<String, u64>,
     /// `None` behaves like a chain without the binding.
     pub pledge: Option<MockPledge>,
 }
 
 impl Querier for MockQuerier {
     fn raw_query(&self, bin_request: &[u8]) -> QuerierResult {
-        match (from_json::<QueryRequest<Empty>>(bin_request), &self.pledge) {
+        let request = from_json::<QueryRequest<Empty>>(bin_request).unwrap();
+        match (&request, &self.pledge) {
             (
-                Ok(QueryRequest::Stargate {
+                QueryRequest::Stargate {
                     path,
                     data,
-                }),
+                },
                 Some(pledge),
-            ) => pledge.handle(&path, &data),
+            ) => pledge.handle(path, data),
+            (
+                QueryRequest::Bank(BankQuery::Balance {
+                    address,
+                    denom,
+                }),
+                _,
+            ) => {
+                let key = (address.clone(), denom.clone());
+                let amount = self.bank.get(&key).copied().unwrap_or_default();
+                answer(&BalanceResponse {
+                    amount: coin(amount.u128(), denom),
+                })
+            },
+            (
+                QueryRequest::Wasm(WasmQuery::Smart {
+                    contract_addr,
+                    msg,
+                }),
+                _,
+            ) if self.wasm_smart.contains_key(contract_addr) => self.wasm_smart[contract_addr](msg),
+            (
+                QueryRequest::Wasm(WasmQuery::ContractInfo {
+                    contract_addr,
+                }),
+                _,
+            ) if self.contract_code_ids.contains_key(contract_addr) => {
+                let mut info = ContractInfoResponse::default();
+                info.code_id = self.contract_code_ids[contract_addr];
+                answer(&info)
+            },
             _ => unsupported(&String::from_utf8_lossy(bin_request)),
         }
     }
 }
 
-fn unsupported(kind: &str) -> QuerierResult {
+pub fn answer(response: &impl serde::Serialize) -> QuerierResult {
+    SystemResult::Ok(ContractResult::Ok(to_json_binary(response).unwrap()))
+}
+
+pub fn unsupported(kind: &str) -> QuerierResult {
     SystemResult::Err(SystemError::UnsupportedRequest {
         kind: kind.to_string(),
     })

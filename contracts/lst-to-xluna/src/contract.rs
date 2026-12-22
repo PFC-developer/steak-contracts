@@ -1,11 +1,14 @@
-use cosmwasm_std::{DepsMut, Env, MessageInfo, Response, Storage, entry_point};
+use cosmwasm_std::{
+    Binary, Deps, DepsMut, Env, MessageInfo, Response, Storage, entry_point, to_json_binary,
+};
 use cw2::set_contract_version;
 
 use crate::{
     chain::assert_chain,
     error::ContractError,
-    msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, SudoMsg},
-    ownership,
+    markets,
+    msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, QueryMsg, SudoMsg},
+    ownership, queries,
     state::{
         APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER, MINT_REFUSAL_RECOVERY_DELAY,
         OWNERSHIP, Ownership,
@@ -93,15 +96,23 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
                 .add_attribute("action", "lst2x/approve_adapter_code")
                 .add_attribute("code_id", code_id.to_string()))
         },
-        // Markets arrive in Task 7.
         SudoMsg::SetModuleFault {
             asset,
-            ..
-        } => Err(ContractError::UnknownMarket {
-            asset,
-        }),
+            faulty,
+        } => markets::set_module_fault(deps, asset, faulty),
         SudoMsg::Owner(msg) => execute_owner(deps, env, msg),
     }
+}
+
+#[entry_point]
+pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> Result<Binary, ContractError> {
+    let res = match msg {
+        QueryMsg::Config {} => to_json_binary(&queries::config(deps)?),
+        QueryMsg::Market {
+            asset,
+        } => to_json_binary(&queries::market(deps, asset)?),
+    };
+    Ok(res?)
 }
 
 /// Run an owner action. The caller checks authority: `execute` requires the owner, and only the
@@ -114,6 +125,18 @@ pub fn execute_owner(deps: DepsMut, _env: Env, msg: OwnerMsg) -> Result<Response
         OwnerMsg::Resume {
             asset,
         } => set_paused(deps, asset, false),
+        OwnerMsg::RegisterMarket {
+            asset,
+            adapter,
+            pair,
+            decimals,
+            pricing,
+            params,
+        } => markets::register(deps, asset, adapter, pair, decimals, pricing, params),
+        OwnerMsg::SetLimits {
+            asset,
+            params,
+        } => markets::set_limits(deps, asset, params),
     }
 }
 
@@ -122,11 +145,8 @@ fn set_paused(
     asset: Option<String>,
     paused: bool,
 ) -> Result<Response, ContractError> {
-    // Markets arrive in Task 7.
     if let Some(asset) = asset {
-        return Err(ContractError::UnknownMarket {
-            asset,
-        });
+        return markets::set_paused(deps, asset, paused);
     }
     CONFIG.update(deps.storage, |mut config| -> Result<_, ContractError> {
         config.intake_paused = paused;

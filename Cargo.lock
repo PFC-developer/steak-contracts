@@ -710,6 +710,8 @@ dependencies = [
  "cosmwasm-std",
  "cw-storage-plus 1.2.0",
  "cw2 1.1.2",
+ "cw20 1.1.2",
+ "pfc-lst-adapter",
  "prost",
  "serde",
  "thiserror",

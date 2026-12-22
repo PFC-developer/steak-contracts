@@ -1,14 +1,18 @@
 use std::marker::PhantomData;
 
 use cosmwasm_std::{
-    Env, OwnedDeps, Uint128,
+    Addr, Decimal, Env, OwnedDeps, Uint128, from_json,
     testing::{MockApi, MockStorage, mock_env, mock_info},
 };
+use pfc_lst_adapter::{
+    AdapterQueryMsg, AssetRef, InfoResponse, RateUpdateResponse, RedemptionValueResponse,
+};
 
-use super::querier::MockQuerier;
+use super::querier::{MockQuerier, answer, unsupported};
 use crate::{
-    contract::instantiate,
-    msg::{ApprovedAdapter, InstantiateMsg, PledgePin},
+    astroport::{AssetInfo, FactoryQueryMsg, PairInfo, PairQueryMsg, SimulationResponse},
+    contract::{instantiate, sudo},
+    msg::{ApprovedAdapter, InstantiateMsg, MarketParams, OwnerMsg, PledgePin, SudoMsg},
 };
 
 pub type MockDeps = OwnedDeps<MockStorage, MockApi, MockQuerier>;
@@ -56,4 +60,137 @@ pub fn setup() -> (MockDeps, Env) {
     instantiate(deps.as_mut(), env.clone(), mock_info("deployer", &[]), default_instantiate_msg())
         .unwrap();
     (deps, env)
+}
+
+pub const LST: &str = "cw20:lst_token";
+
+pub fn cw20_lst() -> AssetRef {
+    AssetRef::Cw20(Addr::unchecked("lst_token"))
+}
+
+pub fn native_lst() -> AssetRef {
+    AssetRef::Native("factory/hub/lst".to_string())
+}
+
+/// Limits sized for a one-validator fixture, so amounts from 100,000 uluna qualify.
+pub fn default_params() -> MarketParams {
+    MarketParams {
+        swap_tolerance_bps: 50,
+        min_luna_margin_bps: 10,
+        max_rate_age: None,
+        keeper_tip: Uint128::zero(),
+        abandon_after: 15_552_000,
+        min_claim_luna: Uint128::new(100_000),
+        r_max: Decimal::percent(120),
+        n_val: 1,
+        force_cap: Uint128::zero(),
+        force_window: 0,
+    }
+}
+
+/// An issuer adapter with code 7 that values the LST at `luna / lst`.
+pub fn set_adapter(deps: &mut MockDeps, addr: &str, asset: AssetRef, luna: u128, lst: u128) {
+    let rate = RateUpdateResponse {
+        live: true,
+        height: None,
+        time: None,
+    };
+    set_adapter_with_rate(deps, addr, asset, luna, lst, rate);
+}
+
+pub fn set_adapter_with_rate(
+    deps: &mut MockDeps,
+    addr: &str,
+    asset: AssetRef,
+    luna: u128,
+    lst: u128,
+    rate: RateUpdateResponse,
+) {
+    deps.querier.contract_code_ids.insert(addr.to_string(), 7);
+    deps.querier.wasm_smart.insert(
+        addr.to_string(),
+        Box::new(move |msg| match from_json(msg).unwrap() {
+            AdapterQueryMsg::Info {} => answer(&InfoResponse {
+                version: "0.1.0".to_string(),
+                issuer: Addr::unchecked("hub"),
+                receipt: asset.clone(),
+                redemption_supported: false,
+            }),
+            AdapterQueryMsg::RedemptionValue {
+                amount,
+            } => answer(&RedemptionValueResponse {
+                luna: amount.multiply_ratio(luna, lst),
+            }),
+            AdapterQueryMsg::RateUpdate {} => answer(&rate),
+        }),
+    );
+}
+
+/// A pair that simulates every sale at `returns` uluna, or cannot simulate.
+pub fn set_pair(deps: &mut MockDeps, addr: &str, infos: Vec<AssetInfo>, returns: Option<u128>) {
+    let pair = addr.to_string();
+    deps.querier.wasm_smart.insert(
+        addr.to_string(),
+        Box::new(move |msg| match (from_json(msg).unwrap(), returns) {
+            (PairQueryMsg::Pair {}, _) => answer(&pair_info(&pair, infos.clone())),
+            (
+                PairQueryMsg::Simulation {
+                    ..
+                },
+                Some(returns),
+            ) => answer(&SimulationResponse {
+                return_amount: Uint128::new(returns),
+                spread_amount: Uint128::zero(),
+                commission_amount: Uint128::zero(),
+            }),
+            _ => unsupported("simulation"),
+        }),
+    );
+}
+
+fn pair_info(pair: &str, asset_infos: Vec<AssetInfo>) -> PairInfo {
+    PairInfo {
+        asset_infos,
+        contract_addr: pair.to_string(),
+        liquidity_token: format!("{pair}_lp"),
+    }
+}
+
+/// A factory that lists `pair` for whatever assets it is asked about.
+pub fn set_factory(deps: &mut MockDeps, pair: &str) {
+    let pair = pair.to_string();
+    deps.querier.wasm_smart.insert(
+        "astroport_factory".to_string(),
+        Box::new(move |msg| {
+            let FactoryQueryMsg::Pair {
+                asset_infos,
+            } = from_json(msg).unwrap();
+            answer(&pair_info(&pair, asset_infos))
+        }),
+    );
+}
+
+pub fn pair_assets(asset: &AssetRef) -> Vec<AssetInfo> {
+    // The order the live pairs report: uluna first.
+    vec![AssetInfo::native("uluna"), asset.into()]
+}
+
+pub fn register_msg(asset: AssetRef, adapter: &str, pair: &str) -> OwnerMsg {
+    OwnerMsg::RegisterMarket {
+        asset,
+        adapter: adapter.to_string(),
+        pair: pair.to_string(),
+        decimals: 6,
+        pricing: true,
+        params: default_params(),
+    }
+}
+
+/// Register a market for `asset` with adapter "adapter" and pair "pair", at 1.25 uluna per LST.
+pub fn register_test_market(deps: &mut MockDeps, env: &Env, asset: AssetRef) {
+    set_adapter(deps, "adapter", asset.clone(), 125, 100);
+    set_pair(deps, "pair", pair_assets(&asset), None);
+    set_factory(deps, "pair");
+    let msg = SudoMsg::Owner(register_msg(asset, "adapter", "pair"));
+    sudo(deps.as_mut(), env.clone(), msg).unwrap();
 }

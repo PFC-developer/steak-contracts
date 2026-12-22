@@ -1,8 +1,9 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Addr, Uint128};
 use cw_storage_plus::{Item, Map};
+use pfc_lst_adapter::AssetRef;
 
-use crate::msg::PledgePin;
+use crate::msg::{MarketParams, PledgePin};
 
 /// Shortest abandonment period a market may set: 180 days, in seconds.
 pub const MIN_ABANDON_AFTER: u64 = 15_552_000;
@@ -13,6 +14,8 @@ pub const CONFIG: Item<Config> = Item::new("config");
 pub const OWNERSHIP: Item<Ownership> = Item::new("ownership");
 /// Adapter code ID to version.
 pub const APPROVED_ADAPTERS: Map<u64, String> = Map::new("approved_adapters");
+/// Keyed by `markets::asset_key`.
+pub const MARKETS: Map<&str, Market> = Map::new("markets");
 
 #[cw_serde]
 pub struct Config {
@@ -33,4 +36,34 @@ pub struct Ownership {
     pub owner: Addr,
     /// The nominee and the last block at which it can accept.
     pub pending: Option<(Addr, u64)>,
+}
+
+#[cw_serde]
+pub struct Market {
+    pub asset: AssetRef,
+    pub adapter: Addr,
+    /// The adapter's code when it was registered.
+    pub adapter_code_id: u64,
+    /// The issuer's hub.
+    pub issuer: Addr,
+    /// The Astroport pair of the asset and uluna.
+    pub pair: Addr,
+    pub lp: AssetRef,
+    pub decimals: u8,
+    pub qualified: Qualifications,
+    pub params: MarketParams,
+    /// Advances with every change to the terms a holder signs.
+    pub terms_version: u64,
+    pub paused: bool,
+    /// Set and cleared only by sudo. Overrides everything the owner does.
+    pub module_fault: bool,
+}
+
+/// What a market is qualified to do.
+#[cw_serde]
+pub struct Qualifications {
+    /// Sales.
+    pub pricing: bool,
+    pub holder_redemption: bool,
+    pub protocol_redemption: bool,
 }
