@@ -1,6 +1,6 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Decimal, Uint128};
-use pfc_lst_adapter::AssetRef;
+use pfc_lst_adapter::{AssetRef, RateUpdateResponse};
 
 use crate::state::{Config, Market, Ownership};
 
@@ -125,6 +125,81 @@ pub enum QueryMsg {
     Market {
         asset: String,
     },
+    /// Price converting `amount` now. Reserves nothing. Response: `QuoteResponse`
+    Quote {
+        asset: String,
+        amount: Uint128,
+        route: RouteMode,
+    },
+}
+
+/// The routes a holder allows.
+#[cw_serde]
+pub enum RouteMode {
+    /// Sell, or redeem if the sale does not qualify and redemption is enabled.
+    Auto,
+    SwapOnly,
+    RedeemOnly,
+}
+
+#[cw_serde]
+pub enum RouteKind {
+    Swap,
+    Redeem,
+}
+
+#[cw_serde]
+pub struct RouteAvailability {
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+/// Amounts are absent when they are unknown or when the sale is unavailable.
+#[cw_serde]
+pub struct QuoteResponse {
+    /// The version to sign.
+    pub terms_version: u64,
+    pub abandon_after: u64,
+    pub swap_tolerance_bps: u16,
+    pub min_claim_luna: Uint128,
+    pub keeper_tip: Uint128,
+    pub height: u64,
+    /// The issuer's redemption value of `r`.
+    pub issuer_value: Option<Uint128>,
+    pub rate_age: Option<RateUpdateResponse>,
+    /// LST kept as the fee.
+    pub h: Uint128,
+    /// LST routed.
+    pub r: Uint128,
+    pub expected_route: Option<RouteKind>,
+    /// Simulated sale output before the LUNA fee: the value to sign.
+    pub quoted_luna: Option<Uint128>,
+    /// LUNA kept as the fee.
+    pub m: Option<Uint128>,
+    /// LUNA deposited for the holder.
+    pub p: Option<Uint128>,
+    /// Least output the sale may return if the holder signs `quoted_luna`.
+    pub min_sale_output: Option<Uint128>,
+    /// xLUNA the holder would receive.
+    pub previewed_x: Option<Uint128>,
+    /// Lowest `min_xluna` worth signing.
+    pub suggested_min_xluna: Option<Uint128>,
+    pub pool: Option<PoolView>,
+    pub sale: RouteAvailability,
+    pub redemption: RouteAvailability,
+}
+
+#[cw_serde]
+pub struct PoolView {
+    /// uluna. Absent when uncapped.
+    pub pool_cap: Option<Uint128>,
+    /// uluna.
+    pub rewards_held: Uint128,
+    pub epoch: u64,
+    /// uxluna this epoch.
+    pub allowance: Uint128,
+    /// uxluna still mintable this epoch.
+    pub remaining: Uint128,
 }
 
 #[cw_serde]

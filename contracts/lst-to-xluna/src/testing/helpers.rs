@@ -8,11 +8,13 @@ use pfc_lst_adapter::{
     AdapterQueryMsg, AssetRef, InfoResponse, RateUpdateResponse, RedemptionValueResponse,
 };
 
-use super::querier::{MockQuerier, answer, unsupported};
+use super::querier::{MockPledge, MockQuerier, answer, unsupported};
 use crate::{
     astroport::{AssetInfo, FactoryQueryMsg, PairInfo, PairQueryMsg, SimulationResponse},
     contract::{instantiate, sudo},
+    markets::asset_key,
     msg::{ApprovedAdapter, InstantiateMsg, MarketParams, OwnerMsg, PledgePin, SudoMsg},
+    pledge::{Epoch, PoolSnapshot, PreviewOutcome},
 };
 
 pub type MockDeps = OwnedDeps<MockStorage, MockApi, MockQuerier>;
@@ -193,4 +195,68 @@ pub fn register_test_market(deps: &mut MockDeps, env: &Env, asset: AssetRef) {
     set_factory(deps, "pair");
     let msg = SudoMsg::Owner(register_msg(asset, "adapter", "pair"));
     sudo(deps.as_mut(), env.clone(), msg).unwrap();
+}
+
+/// An open pool at the rehearsal height that may mint a quarter of `supply` this epoch.
+pub fn pool_of(backing: u128, supply: u128) -> PoolSnapshot {
+    PoolSnapshot {
+        reported_backing: Uint128::new(backing),
+        b_safe: Uint128::new(backing),
+        supply: Uint128::new(supply),
+        paused: false,
+        deposits_disabled: false,
+        pool_cap: None,
+        rewards_held: Uint128::zero(),
+        epoch: Epoch {
+            number: 1,
+            supply_at_boundary: Uint128::new(supply),
+            bps: 2_500,
+            floor: Uint128::zero(),
+            minted: Uint128::zero(),
+            allowance: Uint128::new(supply / 4),
+        },
+        height: 1_000,
+    }
+}
+
+/// Serve `pool` and preview deposits at its rate.
+pub fn set_pool(deps: &mut MockDeps, pool: PoolSnapshot) {
+    let (backing, supply) = (pool.b_safe, pool.supply);
+    let mut pledge = MockPledge::new(default_instantiate_msg().pledge, pool);
+    pledge.preview = Box::new(move |p| {
+        let x = p.multiply_ratio(supply, backing);
+        PreviewOutcome::Success {
+            x,
+            b_hat: backing + p,
+            s_hat: supply + x,
+            rate_ceil_bps: backing.multiply_ratio(10_000u128, supply) + Uint128::one(),
+        }
+    });
+    deps.querier.pledge = Some(pledge);
+}
+
+/// Make every preview return `outcome`.
+pub fn set_preview(deps: &mut MockDeps, outcome: PreviewOutcome) {
+    deps.querier.pledge.as_mut().unwrap().preview = Box::new(move |_| outcome.clone());
+}
+
+/// Make the test pair's sales return `returns` uluna.
+pub fn set_sale_output(deps: &mut MockDeps, asset: &AssetRef, returns: Option<u128>) {
+    set_pair(deps, "pair", pair_assets(asset), returns);
+}
+
+/// An open market at 1.25 uluna per LST, a pool at 1.10 uluna per uxluna, and sales that return
+/// 99,500,000 uluna: the spec's example for 80,000,000 units.
+pub fn setup_open(asset: AssetRef) -> (MockDeps, Env) {
+    let (mut deps, env) = setup();
+    register_test_market(&mut deps, &env, asset.clone());
+    for asset in [None, Some(asset_key(&asset))] {
+        let resume = SudoMsg::Owner(OwnerMsg::Resume {
+            asset,
+        });
+        sudo(deps.as_mut(), env.clone(), resume).unwrap();
+    }
+    set_pool(&mut deps, pool_of(1_100_000_000_000, 1_000_000_000_000));
+    set_sale_output(&mut deps, &asset, Some(99_500_000));
+    (deps, env)
 }

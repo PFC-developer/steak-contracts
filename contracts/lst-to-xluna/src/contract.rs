@@ -8,7 +8,7 @@ use crate::{
     error::ContractError,
     markets,
     msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, OwnerMsg, QueryMsg, SudoMsg},
-    ownership, queries,
+    ownership, queries, quote,
     state::{
         APPROVED_ADAPTERS, CONFIG, Config, MIN_ABANDON_AFTER, MINT_REFUSAL_RECOVERY_DELAY,
         OWNERSHIP, Ownership,
@@ -105,12 +105,17 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
 }
 
 #[entry_point]
-pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> Result<Binary, ContractError> {
+pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractError> {
     let res = match msg {
         QueryMsg::Config {} => to_json_binary(&queries::config(deps)?),
         QueryMsg::Market {
             asset,
         } => to_json_binary(&queries::market(deps, asset)?),
+        QueryMsg::Quote {
+            asset,
+            amount,
+            route,
+        } => to_json_binary(&quote::quote(deps, env, asset, amount, route)?),
     };
     Ok(res?)
 }

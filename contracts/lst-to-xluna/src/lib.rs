@@ -8,6 +8,7 @@ pub mod msg;
 pub mod ownership;
 pub mod pledge;
 pub mod queries;
+pub mod quote;
 pub mod state;
 
 #[cfg(test)]

@@ -5,3 +5,4 @@ mod math;
 mod ownership;
 mod pledge;
 mod querier;
+mod quote;
