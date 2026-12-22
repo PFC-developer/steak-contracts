@@ -6,7 +6,7 @@
 
 **Architecture:**
 - One converter contract holds all custody and accounting. Each issuer is reached through its own adapter contract. Adapters are query-only: they price the LST, and later plans extend them to build the issuer's messages. The converter checks an adapter's code ID against a list that only sudo can extend.
-- Pledge is read through deterministic Stargate queries, whose wire contract this plan defines (Task 4). Plan 2 adds them to the chain.
+- Pledge is read through deterministic Stargate queries, whose wire contract this plan defines (Task 4). Pledge rc7 implements them; deployment still requires the Plan 6 integration evidence described below.
 - The swap path is one transaction made of three steps: intake, the swap reply and the deposit reply. Each submessage uses `ReplyOn::Success`, so any failed check reverts everything, including the holder's LST transfer.
 
 **Tech Stack:** Rust 2021, CosmWasm 1.5 (`cosmwasm-std` 1.5.8 with `stargate`), `cw-storage-plus` 1.2, `cw2` 1.1, `cw20` 1.1, `prost` 0.12, `thiserror` 1. Tests are unit tests with `cosmwasm_std::testing` mocks and a custom querier, following `contracts/hub/src/testing`.
@@ -31,6 +31,8 @@ The spec covers six pieces of work that can be built and tested separately. This
 | 6. Pledge-2 rehearsal qualification | Deployment record, seed, chain anchor verification, gas measurement, live route runs per spec "Acceptance evidence" | ops | Plans 1 and 2; then 3 to 5 per route | All five decisions |
 
 Plan 1 ships the only route the spec allows without a qualified issuer: "A market with only pricing and a qualified pair may launch swap-only after passing the chain checks." Every market starts with holder and protocol redemption disabled, and `redeem_only` reverts. The owner's direction is to ship this route first. Until delayed redemption exists, a holder who does not want the sale price can unbond at the issuer's hub, then deposit the LUNA into Pledge directly.
+
+**Pledge binding status (22 December 2026).** The rc7 release branch at `5b3f80826dea403c1b36b48152b9bdbf6355b9f2` implements `WasmSnapshot`, `DepositPreview` and their Wasm allowlist entries. Six focused tests passed locally against identical binding code at `d296513665ed0bd96cc6675a71fa2dcedae6db9e`; the release commit's full liquid-staking keeper and custom-query CI tests also passed. This closes the missing-query blocker. It establishes preview/deposit agreement for the tested cases, discarded preview state and gas enforcement, but does not establish a complete-route gas bound. Plan 6 still needs the actual converter's swap, deposit and payout, a forced post-deposit failure proving whole-transaction rollback, and representative maximum-pool gas measurements. No installed node or deployed binary was verified. See [inspection scope, source references and test evidence](../../evidence/2026-12-22-pledge-rc7-binding.md).
 
 **Issuer findings (21 December 2026).** These replace the spec's earlier readiness reasoning:
 - **Withdrawal work is bounded.** Both hub families merge requests per (batch, beneficiary). A beneficiary holds at most one entry per batch, plus, on hub 3.0.23 only, at most one retained zero-value entry per written-down batch, so strangers queueing unbonds that name the converter cannot inflate its withdrawal scan. Evidence: `contracts/hub/src/testing/unbond_bound.rs` and `docs/evidence/2026-12-21-pledge-2-unbond-merge.md`. Still open: `withdraw_unbonded` gas once batches 383 and 524 mature, around 11 January 2027.
