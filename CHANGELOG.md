@@ -1,5 +1,9 @@
 # changelog
 
+## lst-to-xluna 0.1.0 (unreleased)
+* new `contracts/lst-to-xluna`: converts a supported LST to native xLUNA in one transaction, by selling it through Astroport and depositing the LUNA into Pledge. Swap-only; redemption through the issuer is not available. Needs a Pledge upgrade that serves the queries in `proto/binding.proto`, and runs only on `pledgeway-rehearsal-1` by default
+* new query-only pricing adapters `contracts/lst-adapter-steak` (STEAK and bLUNA) and `contracts/lst-adapter-eris` (ampLUNA), sharing `packages/lst-adapter`
+
 ## 3.0.23
 * Both hubs record the bank balance changes from staking and reward withdrawals, including the rewards paid when a later redelegation succeeds after a refused move. The observation excludes existing balances, accounts for delegated principal and ends before fees or callbacks run. On chains that omit staking reply events, batches now read their unbonding completion time from the undelegation response.
 * build both hubs at `opt-level = "z"`: at opt-level 3 the CW20 hub's `instantiate` declared 102 locals, over the 100 wasmvm 2 accepts, so the hub could not be stored on Terra (wasmd 0.54) at all; `just check-wasm` checks the artifacts for this

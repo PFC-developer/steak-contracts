@@ -328,7 +328,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 
 **Interfaces:**
 - Produces the wire contract. Plan 2 implements it in Pledge exactly as written. Stargate paths:
-  - `/phoenix.liquidstaking.v1.Query/WasmSnapshot`: `QueryWasmSnapshotRequest {}` returns `QueryWasmSnapshotResponse { bond_denom, receipt_denom, delegator_address, reported_backing: string(Int), b_safe: string(Int), supply: string(Int), paused: bool, deposits_disabled: bool, pool_cap: string(Int) /* "" when uncapped */, rewards_held: string(Int) /* rewards waiting for validator headroom */, epoch: EpochCapacity, height: int64 }`
+  - `/phoenix.liquidstaking.v1.Query/WasmSnapshot`: `QueryWasmSnapshotRequest {}` returns `QueryWasmSnapshotResponse { bond_denom, receipt_denom, delegator_address, reported_backing: string(Int), b_safe: string(Int), supply: string(Int), paused: bool, deposits_disabled: bool, pool_cap: string(Int) /* uluna of backing; "" when uncapped */, rewards_held: string(Int) /* rewards waiting for validator headroom */, epoch: EpochCapacity, height: int64 }`
   - `EpochCapacity { epoch: uint64, supply_at_boundary: string(Int), max_epoch_mint_bps: uint32, max_epoch_mint_floor: string(Int), minted: string(Int), allowance: string(Int) }`
   - `/phoenix.liquidstaking.v1.Query/DepositPreview`: `QueryDepositPreviewRequest { depositor: string, amount: string(Int) }` returns `QueryDepositPreviewResponse { snapshot: QueryWasmSnapshotResponse, ok: bool, codespace: string, code: uint32, requested: string(Int) /* "" when not computed */, b_hat: string(Int), s_hat: string(Int), rate_ceil_bps: string(Int) /* ceil(10_000×E/S) */ }`. Here `requested` is X on success, and the pre-limit count on code 8.
 - Produces Rust types and functions:
@@ -364,7 +364,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 
 - [ ] **Step 2: Run `cargo test -p pfc-lst-to-xluna pledge`** and confirm it fails.
 
-- [ ] **Step 3: Write `proto/binding.proto` and implement `pledge/`.** Use `#[derive(prost::Message)]` structs in `wire.rs`, written by hand, with no build script. Parse `Int` strings into `Uint128`; anything negative or malformed is an error.
+- [ ] **Step 3: Write `proto/binding.proto` and implement `pledge/`.** Use `#[derive(prost::Message)]` structs in `wire.rs` for requests and `MsgDeposit`, written by hand, with no build script. Query responses are serde structs: wasmd converts an accepted Stargate response to proto JSON before the contract sees it. Parse `Int` strings into `Uint128`; anything negative or malformed is an error.
 
 - [ ] **Step 4: Run `cargo test -p pfc-lst-to-xluna pledge`** and confirm it passes.
 
@@ -658,7 +658,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
     3. Compute `(m, p)` and require `p ≥ min_claim_luna`, or fail with `BelowMinClaim`.
     4. Run a fresh `query_preview(p)`. It must be `Success` with `x ≥ min_xluna` and `value_bound_ok(x, b_hat, s_hat, p)`, or fail with `PreviewRejected`.
     5. Re-check `module_fault`.
-    6. Set `op.p` and `op.operation_id = format!("lst2x-{}-{}", env.contract.address, op.id)`.
+    6. Set `op.p`. `op.operation_id` is `format!("lst2x-{}", op.id)`: Pledge scopes IDs to the signer and refuses more than 64 bytes, so a contract address does not fit.
     7. Return a `SubMsg::reply_on_success(deposit_msg(contract, contract, p, min_xluna, env.block.height + 1, &op_id), REPLY_DEPOSIT)`.
   - `REPLY_DEPOSIT: u64 = 2`
 - The contract never queues redemption after an attempted swap. Any error here reverts the whole transaction, including the original LST transfer.
