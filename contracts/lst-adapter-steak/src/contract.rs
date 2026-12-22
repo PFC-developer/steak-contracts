@@ -1,7 +1,7 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
-    Addr, Binary, Deps, DepsMut, Env, MessageInfo, Response, StdError, StdResult, Uint128, Uint256,
-    entry_point, to_json_binary,
+    Addr, Binary, Decimal, Deps, DepsMut, Env, MessageInfo, Response, StdError, StdResult, Uint128,
+    Uint256, entry_point, to_json_binary,
 };
 use cw_storage_plus::Item;
 use cw2::set_contract_version;
@@ -70,8 +70,8 @@ pub fn query(deps: Deps, _env: Env, msg: AdapterQueryMsg) -> StdResult<Binary> {
     }
 }
 
-/// `floor(amount × total_native / total_usteak)` from the hub's live delegations. It ignores
-/// `exchange_rate`, a rounded `Decimal`. README.md lists why the result can only be low.
+/// Price against the supply the hub actually uses, excluding swept shares due for burning.
+/// Recover that integer supply from the rounded rate, then perform the valuation exactly.
 fn redemption_value(deps: Deps, amount: Uint128) -> StdResult<Uint128> {
     let config = CONFIG.load(deps.storage)?;
     let state: StateResponse = deps.querier.query_wasm_smart(config.hub, &QueryMsg::State {})?;
@@ -79,6 +79,26 @@ fn redemption_value(deps: Deps, amount: Uint128) -> StdResult<Uint128> {
     if state.total_usteak.is_zero() || state.total_native.is_zero() {
         return Err(StdError::generic_err("the hub has no supply or no backing"));
     }
-    let value = amount.full_mul(state.total_native) / Uint256::from(state.total_usteak);
+    let supply = pricing_supply(&state)?;
+    let value = amount.full_mul(state.total_native) / supply;
     Ok(value.try_into()?)
+}
+
+/// The hub reports q = floor(B * 10^18 / S), where S excludes shares due for burning.
+/// Therefore floor(B * 10^18 / (q + 1)) + 1 <= S <= floor(B * 10^18 / q).
+/// Intersect with 1..=total_usteak and require exactly one integer. Multiplying the rounded
+/// rate by the amount instead could underprice even an ordinary fractional rate by one uluna.
+fn pricing_supply(state: &StateResponse) -> StdResult<Uint256> {
+    let q = Uint256::from(state.exchange_rate.atomics());
+    if q.is_zero() {
+        return Err(StdError::generic_err("the hub has a zero exchange rate"));
+    }
+    let numerator = state.total_native.full_mul(Decimal::one().atomics());
+    // Both additions fit Uint256: q came from Uint128 and numerator is at most 188 bits.
+    let min = numerator / (q + Uint256::one()) + Uint256::one();
+    let max = (numerator / q).min(Uint256::from(state.total_usteak));
+    if min != max {
+        return Err(StdError::generic_err("the hub's pricing supply is inconsistent or ambiguous"));
+    }
+    Ok(min)
 }

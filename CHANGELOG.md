@@ -3,6 +3,7 @@
 ## lst-to-xluna 0.1.0 (unreleased)
 * new `contracts/lst-to-xluna`: converts a supported LST to native xLUNA in one transaction, by selling it through Astroport and depositing the LUNA into Pledge. Swap-only; redemption through the issuer is not available. Needs a Pledge upgrade that serves the queries in `proto/binding.proto`, and runs only on `pledgeway-rehearsal-1` by default
 * new query-only pricing adapters `contracts/lst-adapter-steak` (STEAK and bLUNA) and `contracts/lst-adapter-eris` (ampLUNA), sharing `packages/lst-adapter`
+* STEAK pricing excludes swept shares already due for burning, matching the hub's redemption rate. The adapter reconstructs the effective integer supply from the reported rate and rejects ambiguous or inconsistent responses, preserving the converter's 99% sale floor.
 
 ## 3.0.23
 * Both hubs record the bank balance changes from staking and reward withdrawals, including the rewards paid when a later redelegation succeeds after a refused move. The observation excludes existing balances, accounts for delegated principal and ends before fees or callbacks run. On chains that omit staking reply events, batches now read their unbonding completion time from the undelegation response.

@@ -387,12 +387,12 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
   - `RateUpdateResponse { live: bool, height: Option<u64>, time: Option<u64> }`
 - Produces (adapter contract):
   - `InstantiateMsg { hub: String, token: String }`
-  - `RedemptionValue` computes `floor(amount × total_native / total_usteak)` from the hub's `QueryMsg::State {}`, which prices from live delegations.
-  - It returns `StdError` when `total_usteak == 0` or `total_native == 0`, even though the hub reports rate 1 at zero supply.
+  - `RedemptionValue` computes `floor(amount × total_native / pricing_supply)` from the hub's `QueryMsg::State {}`. Recover `pricing_supply` as the unique integer consistent with the rounded exchange rate and no greater than `total_usteak`; see the adapter README for the bounds.
+  - It returns `StdError` for empty backing or supply, a zero rate, or inconsistent or ambiguous pricing supply. Multiplying the rounded rate by the input is not an exact substitute.
   - `RateUpdate` returns `live: true`, `height: None` and `time: None`.
   - `redemption_supported` is `false` in Plan 1. Plan 5 may enable it for STEAK; bLUNA stays `false` unless BackBone migrates.
 - **One adapter serves STEAK and bLUNA.** bLUNA's hub is `steak-hub` 3.0.16, whose `StateResponse` (tag `v3.0.16`, `def0b49`, `packages/steak/src/hub.rs`) has the same fields: `total_usteak`, `total_native`, `exchange_rate`, `unlocked_coins`. A live `{"state":{}}` query against the bLUNA hub on Pledge-2 and mainnet returns exactly those four fields. Deploy one instance per market, with its own `hub` and `token`.
-- Note: in the current hub, `total_usteak` includes swept shares that are due, while the hub prices excluding them. 3.0.16 has no swept shares, and sums delegations only to its listed validators. Both effects can only understate V. That is conservative, because it lowers F. Record both as qualification notes in the adapter's README.
+- Review correction: the current hub excludes swept shares due for burning when pricing. The adapter must do the same: understating V lowers F and weakens seller protection. The 3.0.16 hub has no swept shares and sums delegations only to listed validators; qualification must verify that no relevant backing is omitted.
 
 - [ ] **Step 1: Write the failing tests** in `contracts/lst-adapter-steak/src/tests.rs`. They mock the hub's `State` response.
 

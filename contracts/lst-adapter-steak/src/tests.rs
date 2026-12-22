@@ -1,5 +1,6 @@
 use cosmwasm_std::{
-    Addr, ContractResult, OwnedDeps, StdResult, SystemResult, Uint128, WasmQuery, from_json,
+    Addr, ContractResult, Decimal, OwnedDeps, StdResult, SystemResult, Uint128, WasmQuery,
+    from_json,
     testing::{MockApi, MockQuerier, MockStorage, mock_dependencies, mock_env, mock_info},
 };
 use pfc_lst_adapter::{
@@ -32,10 +33,14 @@ fn setup(state: String) -> MockDeps {
     deps
 }
 
-/// The rate is always wrong, to show that the adapter never uses it.
 fn state(native: u128, supply: u128) -> String {
+    let rate = if supply == 0 {
+        Decimal::one()
+    } else {
+        Decimal::checked_from_ratio(native, supply).unwrap_or_default()
+    };
     format!(
-        r#"{{"total_usteak":"{supply}","total_native":"{native}","exchange_rate":"9",
+        r#"{{"total_usteak":"{supply}","total_native":"{native}","exchange_rate":"{rate}",
         "unlocked_coins":[]}}"#
     )
 }
@@ -57,6 +62,69 @@ fn value_from_live_backing() {
 #[test]
 fn value_rounds_down() {
     assert_eq!(value(state(2, 3), 1).unwrap(), 0);
+    // Multiplying by the rounded Decimal would return 1, not the exact 2.
+    assert_eq!(value(state(2, 3), 3).unwrap(), 2);
+}
+
+#[test]
+fn vested_swept_shares_do_not_lower_the_sale_floor() {
+    // Same state as the hub's submitting_a_batch_releases_due_swept_shares_first fixture,
+    // scaled to base units: 1,000 of the 3,000 STEAK are due for burning.
+    let snapshot = r#"{"total_usteak":"3000000000","total_native":"3000000000",
+        "exchange_rate":"1.5","unlocked_coins":[]}"#;
+    assert_eq!(value(snapshot.to_string(), 1_000_000).unwrap(), 1_500_000);
+}
+
+#[test]
+fn partially_vested_swept_shares_use_the_exact_pricing_supply() {
+    // 1,000 of 4,000 shares are due; the recurring rate cannot be multiplied directly.
+    let snapshot = r#"{"total_usteak":"4000000000","total_native":"4000000000",
+        "exchange_rate":"1.333333333333333333","unlocked_coins":[]}"#;
+    assert_eq!(value(snapshot.to_string(), 3_000_000).unwrap(), 4_000_000);
+}
+
+#[test]
+fn rejects_inconsistent_or_ambiguous_pricing_supply() {
+    for (native, supply, rate) in [
+        (125u128, 100u128, "0"),
+        (125, 100, "1"),             // Would need more shares than exist.
+        (125, 100, "9"),             // No integer supply produces this rate.
+        (u128::MAX, u128::MAX, "1"), // Many supplies round to the same rate.
+    ] {
+        let snapshot = format!(
+            r#"{{"total_usteak":"{supply}","total_native":"{native}",
+                "exchange_rate":"{rate}","unlocked_coins":[]}}"#
+        );
+        assert!(value(snapshot, 1_000_000).is_err(), "{native} {supply} {rate}");
+    }
+}
+
+#[test]
+fn recovers_integer_supply_across_rates_and_vesting() {
+    for native in [1u128, 2, 125, 1_000_000, 2_170_383_148_125] {
+        for priced in [1u128, 3, 100, 1_000_000, 1_226_306_680_452] {
+            let rate = Decimal::from_ratio(native, priced);
+            let numerator = Uint128::new(native).full_mul(Decimal::one().atomics());
+            let q = cosmwasm_std::Uint256::from(rate.atomics());
+            for due in [0u128, 1, 1_000_000_000] {
+                let total = priced + due;
+                let snapshot = format!(
+                    r#"{{"total_usteak":"{total}","total_native":"{native}",
+                        "exchange_rate":"{rate}","unlocked_coins":[]}}"#
+                );
+                // If even the adjacent integer has the same reported rate, the query must fail.
+                let ambiguous = (priced > 1
+                    && numerator / cosmwasm_std::Uint256::from(priced - 1) == q)
+                    || (due > 0 && numerator / cosmwasm_std::Uint256::from(priced + 1) == q);
+                let result = value(snapshot, priced);
+                if ambiguous {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap(), native);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -71,8 +139,8 @@ fn zero_backing_rejected() {
 
 #[test]
 fn u128_max_does_not_overflow() {
-    assert_eq!(value(state(u128::MAX, u128::MAX), u128::MAX).unwrap(), u128::MAX);
-    assert!(value(state(u128::MAX, 1), 2).is_err());
+    assert_eq!(value(state(2, 2), u128::MAX).unwrap(), u128::MAX);
+    assert!(value(state(2, 1), u128::MAX).is_err());
 }
 
 #[test]

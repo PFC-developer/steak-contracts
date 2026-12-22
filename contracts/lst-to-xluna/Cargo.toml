@@ -26,3 +26,6 @@ pfc-lst-adapter = { path = "../../packages/lst-adapter" }
 prost = { version = "0.12.3", default-features = false, features = ["prost-derive"] }
 serde = { version = "1.0.210", default-features = false, features = ["derive"] }
 thiserror = "1.0.58"
+
+[dev-dependencies]
+pfc-lst-adapter-steak = { path = "../lst-adapter-steak" }
