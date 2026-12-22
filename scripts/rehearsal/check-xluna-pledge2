@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Rehearse the LST to xLUNA converter on Pledge-2, against its live hubs, pairs and pool.
+
+`deploy` uploads and sets up the contracts, saving their addresses in STATE. `run` seeds the pool
+if it is empty, buys LST and checks sales and refusals. The pool needs an active validator roster.
+
+Other accounts use this chain and rewards accrue in every block, so a refusal is checked by comparing
+the state at the failing block with the block before it. Use a disposable account only.
+"""
+import argparse
+import base64
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("phase", choices=("deploy", "run"))
+parser.add_argument("binary", type=Path, help="terrad for the release the chain runs")
+parser.add_argument("state", type=Path, help="JSON file that records the deployment")
+parser.add_argument("--home", type=Path, required=True, help="home of a test keyring with the disposable key")
+parser.add_argument("--key", default="xluna-test")
+parser.add_argument("--artifacts", type=Path, help="directory filled by `just optimize`")
+parser.add_argument("--faulty", type=Path, help="converter built to fail after the deposit")
+parser.add_argument("--node", default="https://rpc.pledge-v2.pfc.zone:443")
+args = parser.parse_args()
+
+CHAIN = "pledgeway-rehearsal-1"
+LUNA = 1_000_000
+GOV = "terra10d07y265gmmuvt4z0w9aw880jnsr700juxf95n"
+FACTORY = "terra14x9fr055x5hvr48hzy2t4q7kvjvfttsvxusa4xsdcy702mnzsvuqprer8r"
+LSTS = {
+    "ampLUNA": {"hub": "terra10788fkzah89xrdm27zkj5yvhj9x3494lxawzm5qq3vvxcqz2yzaqyd3enk",
+                "asset": "terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct",
+                "pair": "terra1cupwgntu082ypw2ztgtxfzcenexcu6ggp5zzunn3yzfwgrvdcclqgjrjqg",
+                "adapter": "pfc_lst_adapter_eris"},
+    "bLUNA": {"hub": "terra1l2nd99yze5fszmhl5svyh5fky9wm4nz4etlgnztfu4e8809gd52q04n3ea",
+              "asset": "terra17aj4ty4sz4yhgm08na8drc0v03v2jwr3waxcqrwhajj729zhl7zqnpc0ml",
+              "pair": "terra1h32epkd72x7st0wk49z35qlpsxf26pw4ydacs8acq6uka7hgshmq7z7vl9",
+              "adapter": "pfc_lst_adapter_steak"},
+}
+
+
+class Refused(Exception):
+    def __init__(self, tx):
+        super().__init__(tx["raw_log"])
+        self.gas, self.height = int(tx["gas_used"]), int(tx["height"])
+
+
+def cli(*cmd, tries=1):
+    for left in reversed(range(tries)):
+        r = subprocess.run([args.binary, *map(str, cmd), "--home", args.home], capture_output=True, text=True)
+        if not r.returncode:
+            return r.stdout.strip()
+        if not left:
+            raise RuntimeError(f"{cmd[:4]}: {r.stderr.split('Usage:')[0][-900:]}")
+        time.sleep(2)
+
+
+def query(*cmd, height=None):
+    at = ["--height", height] if height else []
+    return json.loads(cli("q", *cmd, *at, "--node", args.node, "-o", "json", tries=3))
+
+
+def smart(contract, msg, **options):
+    return query("wasm", "contract-state", "smart", contract, json.dumps(msg), **options)["data"]
+
+
+def encode(value):
+    return base64.b64encode(json.dumps(value).encode()).decode()
+
+
+def attribute(tx, event, key):
+    return next(a["value"] for e in tx["events"] if e["type"] == event for a in e["attributes"] if a["key"] == key)
+
+
+def tx(*cmd, gas=20_000_000):
+    """Send once, never resend, and return the result once included."""
+    sent = json.loads(cli("tx", *cmd, "--from", args.key, "--keyring-backend", "test", "--chain-id", CHAIN,
+                          "--node", args.node, "--gas", gas, "--gas-prices", "0.015uluna", "-y", "-o", "json"))
+    if sent["code"]:
+        raise RuntimeError(sent["raw_log"])
+    until = time.monotonic() + 90
+    while time.monotonic() < until:
+        time.sleep(2)
+        try:
+            done = json.loads(cli("q", "tx", sent["txhash"], "--node", args.node, "-o", "json"))
+        except RuntimeError as error:
+            if "not found" in str(error):
+                continue
+            raise
+        if done["code"]:
+            raise Refused(done)
+        return done
+    raise RuntimeError(f"no result for {sent['txhash']}")
+
+
+def execute(contract, msg, funds=0, **options):
+    return tx("wasm", "execute", contract, json.dumps(msg), *(["--amount", f"{funds}uluna"] if funds else []), **options)
+
+
+me = cli("keys", "show", args.key, "-a", "--keyring-backend", "test")
+
+
+def deploy():
+    assert not args.state.exists(), f"{args.state} already records a deployment"
+    record = {"codes": {}, "adapters": {}, "converters": {}}
+
+    def save():
+        args.state.write_text(json.dumps(record, indent=2) + "\n")
+
+    def create(code, msg, label):
+        done = tx("wasm", "instantiate", code, json.dumps(msg), "--label", label, "--no-admin")
+        return attribute(done, "instantiate", "_contract_address")
+
+    files = {n: args.artifacts / f"{n}.wasm" for n in ("pfc_lst_adapter_eris", "pfc_lst_adapter_steak", "pfc_lst_to_xluna")}
+    for name, path in {**files, "faulty": args.faulty}.items():
+        record["codes"][name] = int(attribute(tx("wasm", "store", path, gas=60_000_000), "store_code", "code_id"))
+        save()
+    pool = query("liquidstaking", "pool")
+    # A converter accepts an adapter for one market only. The faulty one needs just ampLUNA.
+    for variant, code, names in (("real", "pfc_lst_to_xluna", ("ampLUNA", "bLUNA")), ("faulty", "faulty", ("ampLUNA",))):
+        converter = create(record["codes"][code], {
+            "owner": me, "ownership_accept_window": 1_000, "treasury": me, "governance": GOV,
+            "astroport_factory": FACTORY, "min_pool_backing": str(100 * LUNA),
+            "pledge": {"bond_denom": "uluna", "receipt_denom": "uxluna", "delegator_address": pool["delegator_address"]},
+            "approved_adapters": [{"code_id": record["codes"][LSTS[n]["adapter"]], "version": "0.1.0"} for n in LSTS],
+        }, f"xLUNA rehearsal {variant}")
+        record["converters"][variant] = converter
+        save()
+        for name in names:
+            lst = LSTS[name]
+            adapter = create(record["codes"][lst["adapter"]], {"hub": lst["hub"], "token": lst["asset"]}, f"rehearsal {name}")
+            record["adapters"][f"{variant} {name}"] = adapter
+            save()
+            execute(converter, {"owner": {"register_market": {
+                "asset": {"cw20": lst["asset"]}, "adapter": adapter, "pair": lst["pair"], "decimals": 6, "pricing": True,
+                "params": {"swap_tolerance_bps": 50, "min_luna_margin_bps": 10, "max_rate_age": None, "keeper_tip": "0",
+                           "abandon_after": 15_552_000, "min_claim_luna": "1340000", "r_max": "1.2", "n_val": 32,
+                           "force_cap": "0", "force_window": 1}}}})
+            execute(converter, {"owner": {"resume": {"asset": f"cw20:{lst['asset']}"}}})
+        execute(converter, {"owner": {"resume": {"asset": None}}})
+    return record
+
+
+def bank(address, **at):
+    return {c["denom"]: int(c["amount"]) for c in query("bank", "balances", address, **at)["balances"]}
+
+
+def held(lst, address, **at):
+    return int(smart(lst["asset"], {"balance": {"address": address}}, **at)["balance"])
+
+
+def view(converter, lst, height):
+    """What a conversion can move, except our LUNA (it pays the fee) and rewards still accruing."""
+    pool = query("liquidstaking", "pool", height=height)
+    pages = query("wasm", "contract-state", "all", converter, "--limit", "200", height=height)
+    assert not pages["pagination"].get("next_key")
+    return {"xluna": bank(me, height=height).get("uxluna", 0), "converter": bank(converter, height=height),
+            "lst": [held(lst, a, height=height) for a in (me, converter, lst["pair"])], "state": pages["models"],
+            "reserves": smart(lst["pair"], {"pool": {}}, height=height),
+            "pool": {k: pool[k] for k in ("backing", "supply", "queued_shares")}}
+
+
+def get_quote(converter, lst, amount):
+    return smart(converter, {"quote": {"asset": f"cw20:{lst['asset']}", "amount": str(amount), "route": "swap_only"}})
+
+
+def convert(converter, lst, amount, quoted, minimum, version, **options):
+    height = int(json.loads(cli("status", "--node", args.node, tries=3))["sync_info"]["latest_block_height"])
+    terms = {"route": "swap_only", "min_xluna": str(minimum), "min_luna": None, "quoted_luna": str(quoted),
+             "deadline_height": height + 100, "expected_terms_version": version}
+    return execute(lst["asset"], {"send": {"contract": converter, "amount": str(amount),
+                                           "msg": encode({"convert": terms})}}, **options)
+
+
+def sells(converter, lst, amount):
+    quote = get_quote(converter, lst, amount)
+    assert quote["sale"]["available"], quote["sale"]["reason"]
+    done = convert(converter, lst, amount, quote["quoted_luna"], quote["suggested_min_xluna"], quote["terms_version"])
+    height = int(done["height"])
+    before, after = view(converter, lst, height - 1), view(converter, lst, height)
+    event = lambda key: int(attribute(done, "wasm-lst2x/converted", key))
+    h, d, m, p, x = map(event, "hdmpx")
+    assert (h, m, p) == (amount * 50 // 10_000, d * 50 // 10_000, d - m), (h, d, m, p)
+    assert d >= int(quote["min_sale_output"]) and x >= int(quote["suggested_min_xluna"]), (d, x, quote)
+    assert after["xluna"] - before["xluna"] == x, (before["xluna"], after["xluna"], x)
+    assert before["lst"][0] - after["lst"][0] == amount and after["lst"][1] - before["lst"][1] == h
+    assert after["converter"].get("uluna", 0) - before["converter"].get("uluna", 0) == m
+    assert after["converter"].get("uxluna", 0) == before["converter"].get("uxluna", 0)
+    books = smart(converter, {"balances": {}})
+    assert not books["deficit"] and all(c["amount"] == "0" for c in books["unassigned"]), books
+    return {"tx": done["txhash"], "height": height, "gas": int(done["gas_used"]), "sold": amount, "luna": d, "xluna": x,
+            "previewed_xluna": int(quote["previewed_x"]), "percent_of_redemption": round(100 * d / int(quote["issuer_value"]), 2)}
+
+
+def refused(reason, converter, lst, *terms, **options):
+    try:
+        convert(converter, lst, *terms, **options)
+    except Refused as refusal:
+        assert re.search(reason, str(refusal)), refusal
+        before, after = view(converter, lst, refusal.height - 1), view(converter, lst, refusal.height)
+        assert before == after, {k: (before[k], after[k]) for k in before if before[k] != after[k]}
+        return {"height": refusal.height, "gas": refusal.gas, "error": str(refusal)[:260]}
+    raise AssertionError(f"accepted, expected: {reason}")
+
+
+def run():
+    record = json.loads(args.state.read_text())
+    real, faulty = record["converters"]["real"], record["converters"]["faulty"]
+    assert query("liquidstaking", "epoch")["epoch"]["active_revision"] != "0", "the pool has no active roster"
+    amp, bluna = LSTS["ampLUNA"], LSTS["bLUNA"]
+    report = {"seed": None}
+    if int(query("liquidstaking", "pool")["backing"]) < 1_000 * LUNA:
+        report["seed"] = tx("liquidstaking", "deposit", f"{1_000 * LUNA}uluna", "1")["txhash"]
+    amount = 200 * LUNA
+    if held(amp, me) < 3 * amount:
+        execute(amp["pair"], {"swap": {"offer_asset": {"info": {"native_token": {"denom": "uluna"}}, "amount": str(2_000 * LUNA)},
+                                       "belief_price": None, "max_spread": "0.05", "to": None}}, 2_000 * LUNA)
+    if held(bluna, me) < 10 * LUNA:
+        execute(bluna["hub"], {"bond": {"receiver": None, "exec_msg": None}}, 50 * LUNA)
+
+    checks = report["ampLUNA"] = {"sale": sells(real, amp, amount)}
+    q = get_quote(real, amp, amount)
+    luna, low, version = int(q["quoted_luna"]), int(q["suggested_min_xluna"]), q["terms_version"]
+    checks["minimum too high"] = refused("minimum", real, amp, amount, luna, int(q["previewed_x"]) * 101 // 100, version)
+    checks["quote 1% above the market"] = refused("below|less than", real, amp, amount, luna * 101 // 100, low, version)
+    checks["old terms"] = refused("terms", real, amp, amount, luna, low, version + 1)
+    late = checks["failure after the deposit"] = refused("forced after minting [1-9]", faulty, amp, amount, luna, low, version)
+    checks["out of gas"] = refused("out of gas", real, amp, amount, luna, low, version, gas=late["gas"] - 1)
+    checks["second sale"] = sells(real, amp, amount)
+
+    q = get_quote(real, bluna, 10 * LUNA)
+    checks = report["bLUNA"] = {"quote": q["sale"]}
+    if not q["sale"]["available"]:
+        # Sign a low quote, so that only the floor stands in the way.
+        value = int(q["issuer_value"])
+        checks["sale under the floor"] = refused("floor|below|less than", real, bluna, 10 * LUNA, value // 2, 1, q["terms_version"])
+    # The faulty converter must never take a real sale.
+    execute(faulty, {"owner": {"pause": {"asset": None}}})
+    report["pool"] = query("liquidstaking", "pool")
+    return report
+
+
+print(json.dumps(deploy() if args.phase == "deploy" else run(), indent=2))
