@@ -8,3 +8,5 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/PFC-developer/steak-contracts"
 
 [dependencies]
+cosmwasm-schema = "1.5.8"
+cosmwasm-std = "1.5.8"

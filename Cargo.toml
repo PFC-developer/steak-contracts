@@ -1,5 +1,6 @@
 [workspace]
 members = ["contracts/token", "contracts/hub", "contracts/hub-tf", "contracts/lst-to-xluna",
+    "contracts/lst-adapter-steak", "contracts/lst-adapter-eris",
     "packages/steak", "packages/lst-adapter"]
 resolver = '1'
 
@@ -21,6 +22,12 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.pfc-lst-to-xluna]
+opt-level = "z"
+
+[profile.release.package.pfc-lst-adapter-steak]
+opt-level = "z"
+
+[profile.release.package.pfc-lst-adapter-eris]
 opt-level = "z"
 
 [profile.release]
