@@ -17,3 +17,4 @@ cw2 = "1.1.2"
 cw-storage-plus = "1.2.0"
 pfc-lst-adapter = { path = "../../packages/lst-adapter" }
 pfc-steak = { path = "../../packages/steak" }
+serde = { version = "1.0.210", default-features = false, features = ["derive"] }

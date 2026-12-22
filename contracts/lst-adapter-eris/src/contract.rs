@@ -9,7 +9,7 @@ use pfc_lst_adapter::{
     AdapterQueryMsg, AssetRef, InfoResponse, RateUpdateResponse, RedemptionValueResponse,
 };
 
-use crate::state_msg::{ErisQueryMsg, ErisStateResponse};
+use crate::state_msg::{ErisConfigResponse, ErisQueryMsg, ErisStateResponse};
 
 pub const CONTRACT_NAME: &str = "crates.io:pfc-lst-adapter-eris";
 pub const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,9 +38,19 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    let hub = deps.api.addr_validate(&msg.hub)?;
+    let token = deps.api.addr_validate(&msg.token)?;
+
+    // A token from another issuer would be sold at this hub's price.
+    let hub_config: ErisConfigResponse =
+        deps.querier.query_wasm_smart(&hub, &ErisQueryMsg::Config {})?;
+    if hub_config.stake_token != token.as_str() {
+        return Err(StdError::generic_err("the hub does not issue this token"));
+    }
+
     CONFIG.save(deps.storage, &Config {
-        hub: deps.api.addr_validate(&msg.hub)?,
-        token: deps.api.addr_validate(&msg.token)?,
+        hub,
+        token,
     })?;
     Ok(Response::new())
 }

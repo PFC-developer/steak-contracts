@@ -17,6 +17,28 @@ use crate::{
 fn vested_steak_sale_enforces_the_hubs_effective_rate() {
     let (mut deps, env) = setup_open(cw20_lst());
     let mut adapter_deps = mock_dependencies();
+    adapter_deps.querier.update_wasm(|request| {
+        let WasmQuery::Smart {
+            contract_addr,
+            msg,
+        } = request
+        else {
+            panic!("unexpected adapter query");
+        };
+        assert_eq!(contract_addr, "hub");
+        if msg.as_slice() == br#"{"config":{}}"# {
+            let config = br#"{"steak_token":"lst_token","denom":"uluna"}"#;
+            return SystemResult::Ok(ContractResult::Ok(config.as_slice().into()));
+        }
+        assert_eq!(msg.as_slice(), br#"{"state":{}}"#);
+        // 1,000 of the 3,000 shares are due for burning, so the hub redeems at 1.5.
+        SystemResult::Ok(ContractResult::Ok(
+            br#"{"total_usteak":"3000000000","total_native":"3000000000",
+                "exchange_rate":"1.5","unlocked_coins":[]}"#
+                .as_slice()
+                .into(),
+        ))
+    });
     adapter::instantiate(
         adapter_deps.as_mut(),
         env.clone(),
@@ -27,24 +49,6 @@ fn vested_steak_sale_enforces_the_hubs_effective_rate() {
         },
     )
     .unwrap();
-    adapter_deps.querier.update_wasm(|request| {
-        let WasmQuery::Smart {
-            contract_addr,
-            msg,
-        } = request
-        else {
-            panic!("unexpected adapter query");
-        };
-        assert_eq!(contract_addr, "hub");
-        assert_eq!(msg.as_slice(), br#"{"state":{}}"#);
-        // 1,000 of the 3,000 shares are due for burning, so the hub redeems at 1.5.
-        SystemResult::Ok(ContractResult::Ok(
-            br#"{"total_usteak":"3000000000","total_native":"3000000000",
-                "exchange_rate":"1.5","unlocked_coins":[]}"#
-                .as_slice()
-                .into(),
-        ))
-    });
     let adapter_env = env.clone();
     deps.querier.wasm_smart.insert(
         "adapter".to_string(),

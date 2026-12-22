@@ -1,8 +1,9 @@
 # STEAK and bLUNA pricing adapter
 
 Reports the `steak-hub` redemption estimate from its live `State`. STEAK and
-bLUNA use the same code: deploy one instance per market, with its own `hub` and `token`. The
-adapter does not check that the hub issues that token, so verify the pair before approving a market.
+bLUNA use the same code: deploy one instance per market, with its own `hub` and `token`. Setup fails
+unless the hub's `Config` names that token and stakes uluna. That catches a wrong pair, not a fake
+hub, so still verify the hub's address before approving a market.
 
 It is query-only. Redemption is not supported: the hub's `WithdrawUnbondedAdmin` can pay the
 converter without a receipt it can attribute.

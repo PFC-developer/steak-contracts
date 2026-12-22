@@ -700,6 +700,7 @@ dependencies = [
  "cw2 1.1.2",
  "pfc-lst-adapter",
  "pfc-steak",
+ "serde",
 ]
 
 [[package]]

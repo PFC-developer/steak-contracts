@@ -23,8 +23,8 @@ The spec covers six pieces of work that can be built and tested separately. This
 
 | Plan | Scope | Repository | Depends on | Blocked by spec decision |
 | --- | --- | --- | --- | --- |
-| **1. Converter core and swap-only route** (this document) | Crate, ownership and sudo, markets and signed terms, Pledge binding client, pricing adapters (STEAK and bLUNA; ampLUNA), quote, swap intake, deposit and mint value bound, fee inventory | steak-contracts | — | None for local build. Activation needs Plan 2 and decisions 1, 4 and 5 |
-| 2. Pledge Wasm binding | `WasmSnapshot` and `DepositPreview` queries implementing the proto in Task 4, accepted-query registration, gas bounds, preview-matches-deposit tests | pledge | Plan 1, Task 4 (wire contract) | Decision 1 (upgrade revision) |
+| **1. Converter core and swap-only route** (this document) | Crate, ownership and sudo, markets and signed terms, Pledge binding client, pricing adapters (STEAK and bLUNA; ampLUNA), quote, swap intake, deposit and mint value bound, fee inventory | steak-contracts | — | None for local build. Activation needs a chain running Plan 2 and decisions 1, 4 and 5 |
+| 2. Pledge Wasm binding (in rc7; maximum-pool gas still unmeasured, see below) | `WasmSnapshot` and `DepositPreview` queries implementing the proto in Task 4, accepted-query registration, gas bounds, preview-matches-deposit tests | pledge | Plan 1, Task 4 (wire contract) | Decision 1 (upgrade revision) |
 | 3. Delayed redemption and settlement | Claims, adapter queue and collect, share intervals, slash evidence, settlement order, refusal evidence, pause observations, recovery, expiry, `settlement_candidates`, `pending_batches`, combined withdrawals, suspension and retry, `reconcile_gaps`, write-off, late payment, `replace_adapter`. First target ampLUNA | steak-contracts | Plan 1; a qualified issuer: ampLUNA first; STEAK after Plan 5; bLUNA only if BackBone migrates | Decision 5; ampLUNA qualification (spec "Issuer readiness") |
 | 4. Liquidity, treasury and wind-down | `provide_fees`, `manage` with `force_cap`, `redeem_protocol_lst`, `return_to_treasury`, full balance buckets, treasury freezes, wind-down and retirement | steak-contracts | Plan 1; Plan 3 for `redeem_protocol_lst` | Decisions 2 and 4 |
 | 5. STEAK hub issuer upgrade | Remove `WithdrawUnbondedAdmin`, or refuse it when the beneficiary is a converter; optionally delete zero-value retained requests. Covers bLUNA only if BackBone migrates its hub | steak-contracts (`contracts/hub`) | — | Separate approval required (spec "Issuer readiness") |
@@ -86,7 +86,7 @@ contracts/lst-adapter-eris/
   src/tests.rs
 contracts/lst-to-xluna/
   Cargo.toml
-  proto/binding.proto   # wire contract for Plan 2 (Task 4)
+  proto/binding.proto   # wire contract, implemented by Pledge rc7 (Task 4)
   src/lib.rs
   src/contract.rs       # entry points: instantiate, execute, sudo, reply, query, migrate
   src/error.rs          # ContractError
@@ -329,7 +329,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 - Modify: `src/testing/querier.rs` (add `MockPledge` serving Stargate paths)
 
 **Interfaces:**
-- Produces the wire contract. Plan 2 implements it in Pledge exactly as written. Stargate paths:
+- Produces the wire contract. Pledge rc7 implements it as written (Plan 2). Stargate paths:
   - `/phoenix.liquidstaking.v1.Query/WasmSnapshot`: `QueryWasmSnapshotRequest {}` returns `QueryWasmSnapshotResponse { bond_denom, receipt_denom, delegator_address, reported_backing: string(Int), b_safe: string(Int), supply: string(Int), paused: bool, deposits_disabled: bool, pool_cap: string(Int) /* uluna of backing; "" when uncapped */, rewards_held: string(Int) /* rewards waiting for validator headroom */, epoch: EpochCapacity, height: int64 }`
   - `EpochCapacity { epoch: uint64, supply_at_boundary: string(Int), max_epoch_mint_bps: uint32, max_epoch_mint_floor: string(Int), minted: string(Int), allowance: string(Int) }`
   - `/phoenix.liquidstaking.v1.Query/DepositPreview`: `QueryDepositPreviewRequest { depositor: string, amount: string(Int) }` returns `QueryDepositPreviewResponse { snapshot: QueryWasmSnapshotResponse, ok: bool, codespace: string, code: uint32, requested: string(Int) /* "" when not computed */, b_hat: string(Int), s_hat: string(Int), rate_ceil_bps: string(Int) /* ceil(10_000×E/S) */ }`. Here `requested` is X on success, and the pre-limit count on code 8.
@@ -391,6 +391,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
   - `InstantiateMsg { hub: String, token: String }`
   - `RedemptionValue` computes `floor(amount × total_native / pricing_supply)` from the hub's `QueryMsg::State {}`. Recover `pricing_supply` as the unique integer consistent with the rounded exchange rate and no greater than `total_usteak`; see the adapter README for the bounds.
   - It returns `StdError` for empty backing or supply, a zero rate, or inconsistent or ambiguous pricing supply. Multiplying the rounded rate by the input is not an exact substitute.
+  - Instantiation fails unless the hub's `Config` names `token` and stakes `uluna`. The Eris adapter checks the token the same way.
   - `RateUpdate` returns `live: true`, `height: None` and `time: None`.
   - `redemption_supported` is `false` in Plan 1. Plan 5 may enable it for STEAK; bLUNA stays `false` unless BackBone migrates.
 - **One adapter serves STEAK and bLUNA.** bLUNA's hub is `steak-hub` 3.0.16, whose `StateResponse` (tag `v3.0.16`, `def0b49`, `packages/steak/src/hub.rs`) has the same fields: `total_usteak`, `total_native`, `exchange_rate`, `unlocked_coins`. A live `{"state":{}}` query against the bLUNA hub on Pledge-2 and mainnet returns exactly those four fields. Deploy one instance per market, with its own `hub` and `token`.

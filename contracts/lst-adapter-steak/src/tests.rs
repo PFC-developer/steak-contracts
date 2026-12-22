@@ -1,6 +1,6 @@
 use cosmwasm_std::{
-    Addr, ContractResult, Decimal, OwnedDeps, StdResult, SystemResult, Uint128, WasmQuery,
-    from_json,
+    Addr, ContractResult, Decimal, OwnedDeps, Response, StdResult, SystemResult, Uint128,
+    WasmQuery, from_json,
     testing::{MockApi, MockQuerier, MockStorage, mock_dependencies, mock_env, mock_info},
 };
 use pfc_lst_adapter::{
@@ -11,25 +11,42 @@ use crate::contract::{InstantiateMsg, instantiate, query};
 
 type MockDeps = OwnedDeps<MockStorage, MockApi, MockQuerier>;
 
-/// An adapter whose hub answers `{"state":{}}` with `state`.
-fn setup(state: String) -> MockDeps {
+const HUB_CONFIG: &str = r#"{"steak_token":"token","denom":"uluna","fee_rate":"0.1"}"#;
+
+/// A chain whose hub answers `config` and `state`.
+fn mock_hub(config: &str, state: String) -> MockDeps {
+    let config = config.to_string();
     let mut deps = mock_dependencies();
-    let msg = InstantiateMsg {
-        hub: "hub".to_string(),
-        token: "token".to_string(),
-    };
-    instantiate(deps.as_mut(), mock_env(), mock_info("deployer", &[]), msg).unwrap();
     deps.querier.update_wasm(move |request| match request {
         WasmQuery::Smart {
             contract_addr,
             msg,
         } => {
             assert_eq!(contract_addr, "hub");
-            assert_eq!(msg.as_slice(), br#"{"state":{}}"#);
-            SystemResult::Ok(ContractResult::Ok(state.as_bytes().into()))
+            let answer = match msg.as_slice() {
+                br#"{"config":{}}"# => &config,
+                br#"{"state":{}}"# => &state,
+                _ => panic!("unexpected hub query"),
+            };
+            SystemResult::Ok(ContractResult::Ok(answer.as_bytes().into()))
         },
         _ => panic!("unexpected query"),
     });
+    deps
+}
+
+fn init(deps: &mut MockDeps, hub: &str, token: &str) -> StdResult<Response> {
+    let msg = InstantiateMsg {
+        hub: hub.to_string(),
+        token: token.to_string(),
+    };
+    instantiate(deps.as_mut(), mock_env(), mock_info("deployer", &[]), msg)
+}
+
+/// An adapter whose hub answers `{"state":{}}` with `state`.
+fn setup(state: String) -> MockDeps {
+    let mut deps = mock_hub(HUB_CONFIG, state);
+    init(&mut deps, "hub", "token").unwrap();
     deps
 }
 
@@ -172,4 +189,18 @@ fn parses_live_bluna_3_0_16_state() {
     let state = r#"{"total_usteak":"1226306680452","total_native":"2170383148125",
         "exchange_rate":"1.769853481777516066","unlocked_coins":[]}"#;
     assert_eq!(value(state.to_string(), 1_000_000).unwrap(), 1_769_853);
+}
+
+#[test]
+fn setup_rejects_a_token_the_hub_does_not_issue() {
+    let mut deps = mock_hub(HUB_CONFIG, state(125, 100));
+    let err = init(&mut deps, "hub", "other").unwrap_err();
+    assert!(err.to_string().contains("does not issue this token"), "{err}");
+}
+
+#[test]
+fn setup_rejects_a_hub_for_another_chain() {
+    let config = r#"{"steak_token":"token","denom":"uosmo"}"#;
+    let err = init(&mut mock_hub(config, state(125, 100)), "hub", "token").unwrap_err();
+    assert!(err.to_string().contains("does not stake uluna"), "{err}");
 }

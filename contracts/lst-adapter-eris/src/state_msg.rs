@@ -7,7 +7,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ErisQueryMsg {
+    Config {},
     State {},
+}
+
+/// Only the field checked at setup.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ErisConfigResponse {
+    pub stake_token: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

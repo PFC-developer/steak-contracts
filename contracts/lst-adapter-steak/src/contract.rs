@@ -9,6 +9,7 @@ use pfc_lst_adapter::{
     AdapterQueryMsg, AssetRef, InfoResponse, RateUpdateResponse, RedemptionValueResponse,
 };
 use pfc_steak::hub::{QueryMsg, StateResponse};
+use serde::Deserialize;
 
 pub const CONTRACT_NAME: &str = "crates.io:pfc-lst-adapter-steak";
 pub const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -29,6 +30,13 @@ pub struct Config {
     pub token: Addr,
 }
 
+/// The part of the hub's config checked at setup. Hub versions differ in the other fields.
+#[derive(Deserialize)]
+struct HubConfig {
+    steak_token: String,
+    denom: String,
+}
+
 #[entry_point]
 pub fn instantiate(
     deps: DepsMut,
@@ -37,9 +45,21 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    let hub = deps.api.addr_validate(&msg.hub)?;
+    let token = deps.api.addr_validate(&msg.token)?;
+
+    // A token from another issuer would be sold at this hub's price.
+    let hub_config: HubConfig = deps.querier.query_wasm_smart(&hub, &QueryMsg::Config {})?;
+    if hub_config.steak_token != token.as_str() {
+        return Err(StdError::generic_err("the hub does not issue this token"));
+    }
+    if hub_config.denom != "uluna" {
+        return Err(StdError::generic_err("the hub does not stake uluna"));
+    }
+
     CONFIG.save(deps.storage, &Config {
-        hub: deps.api.addr_validate(&msg.hub)?,
-        token: deps.api.addr_validate(&msg.token)?,
+        hub,
+        token,
     })?;
     Ok(Response::new())
 }
