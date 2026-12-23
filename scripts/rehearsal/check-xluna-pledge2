@@ -23,6 +23,7 @@ parser.add_argument("--home", type=Path, required=True, help="home of a test key
 parser.add_argument("--key", default="xluna-test")
 parser.add_argument("--artifacts", type=Path, help="directory filled by `just optimize`")
 parser.add_argument("--faulty", type=Path, help="converter built to fail after the deposit")
+parser.add_argument("--pauser", help="address that may pause the converters")
 parser.add_argument("--node", default="https://rpc.pledge-v2.pfc.zone:443")
 args = parser.parse_args()
 
@@ -122,7 +123,7 @@ def deploy():
     # A converter accepts an adapter for one market only. The faulty one needs just ampLUNA.
     for variant, code, names in (("real", "pfc_lst_to_xluna", ("ampLUNA", "bLUNA")), ("faulty", "faulty", ("ampLUNA",))):
         converter = create(record["codes"][code], {
-            "owner": me, "ownership_accept_window": 1_000, "governance": GOV,
+            "owner": me, "ownership_accept_window": 1_000, "governance": GOV, "pauser": args.pauser,
             "astroport_factory": FACTORY, "min_pool_backing": str(100 * LUNA),
             "pledge": {"bond_denom": "uluna", "receipt_denom": "uxluna", "delegator_address": pool["delegator_address"]},
             "approved_adapters": [{"code_id": record["codes"][LSTS[n]["adapter"]], "version": "0.1.0"} for n in LSTS],

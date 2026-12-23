@@ -12,6 +12,13 @@ pub fn assert_owner(storage: &dyn Storage, sender: &Addr) -> Result<(), Contract
     Ok(())
 }
 
+pub fn assert_can_pause(storage: &dyn Storage, sender: &Addr) -> Result<(), ContractError> {
+    if CONFIG.load(storage)?.pauser.as_ref() == Some(sender) {
+        return Ok(());
+    }
+    assert_owner(storage, sender)
+}
+
 /// Nominate a new owner, replacing any pending nomination. The caller checks authority.
 pub fn transfer(deps: DepsMut, env: Env, new_owner: String) -> Result<Response, ContractError> {
     let nominee = deps.api.addr_validate(&new_owner)?;

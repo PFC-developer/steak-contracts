@@ -48,6 +48,7 @@ pub fn default_instantiate_msg() -> InstantiateMsg {
         owner: "owner".to_string(),
         ownership_accept_window: 10,
         governance: "governance".to_string(),
+        pauser: Some("pauser".to_string()),
         astroport_factory: "astroport_factory".to_string(),
         pledge: PledgePin {
             bond_denom: "uluna".to_string(),

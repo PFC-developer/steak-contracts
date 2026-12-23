@@ -120,10 +120,10 @@ contracts/lst-to-xluna/
 - Produces:
   - `chain::ALLOWED_CHAIN_ID: &str`
   - `chain::assert_chain(env: &Env) -> Result<(), ContractError>`
-  - `msg::InstantiateMsg { owner: String, ownership_accept_window: u64, governance: String, astroport_factory: String, pledge: PledgePin, min_pool_backing: Uint128, approved_adapters: Vec<ApprovedAdapter> }`
+  - `msg::InstantiateMsg { owner: String, ownership_accept_window: u64, governance: String, pauser: Option<String>, astroport_factory: String, pledge: PledgePin, min_pool_backing: Uint128, approved_adapters: Vec<ApprovedAdapter> }`
   - `msg::PledgePin { bond_denom: String, receipt_denom: String, delegator_address: String }`
   - `msg::ApprovedAdapter { code_id: u64, version: String }`
-  - `state::Config { governance: Addr, astroport_factory: Addr, pledge: PledgePin, min_pool_backing: Uint128, min_abandon_after: u64, mint_refusal_recovery_delay: u64, ownership_accept_window: u64, intake_paused: bool }`, stored in `CONFIG: Item<Config>`
+  - `state::Config { governance: Addr, pauser: Option<Addr>, astroport_factory: Addr, pledge: PledgePin, min_pool_backing: Uint128, min_abandon_after: u64, mint_refusal_recovery_delay: u64, ownership_accept_window: u64, intake_paused: bool }`, stored in `CONFIG: Item<Config>`
   - `state::APPROVED_ADAPTERS: Map<u64, String>` (code ID to version)
   - `state::OWNERSHIP: Item<Ownership>`, where `Ownership { owner: Addr, pending: Option<(Addr, u64 /* last block for acceptance */)> }`
   - `state::MIN_ABANDON_AFTER: u64 = 15_552_000`
