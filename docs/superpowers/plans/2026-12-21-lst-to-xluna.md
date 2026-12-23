@@ -1,19 +1,17 @@
 # LST to xLUNA Converter Implementation Plan
 
-> **For executors:** Follow the approved Assay brief and the repository execution and review procedure. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For executors:** Follow this plan and the repository execution and review procedure. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `contracts/lst-to-xluna`. Its first deliverable is the swap-only route: a holder sends a supported LST, the contract sells it through Astroport and deposits the LUNA into Pledge, and the holder receives native xLUNA in the same transaction.
 
 **Architecture:**
 - One converter contract holds all custody and accounting. Each issuer is reached through its own adapter contract. Adapters are query-only: they price the LST, and later plans extend them to build the issuer's messages. The converter checks an adapter's code ID against a list that only sudo can extend.
-- Pledge is read through deterministic Stargate queries, whose wire contract this plan defines (Task 4). Plan 2 adds them to the chain.
+- Pledge is read through deterministic Stargate queries, whose wire contract this plan defines (Task 4). Pledge rc7 implements them; deployment still requires the Plan 6 integration evidence described below.
 - The swap path is one transaction made of three steps: intake, the swap reply and the deposit reply. Each submessage uses `ReplyOn::Success`, so any failed check reverts everything, including the holder's LST transfer.
 
 **Tech Stack:** Rust 2021, CosmWasm 1.5 (`cosmwasm-std` 1.5.8 with `stargate`), `cw-storage-plus` 1.2, `cw2` 1.1, `cw20` 1.1, `prost` 0.12, `thiserror` 1. Tests are unit tests with `cosmwasm_std::testing` mocks and a custom querier, following `contracts/hub/src/testing`.
 
 **Spec:** `specs/lst-to-xluna.md` (Draft 1.17, merged to `main` in #23 as `6754e4e`; Draft 1.18 corrects "Issuer readiness" with the findings below). Executors read the spec and this plan together.
-
-**Brief:** None yet. The spec ends "This draft creates no execution briefs." Create the owning brief with `assay:author-brief` before dispatching work; this plan is its scope contract.
 
 ---
 
@@ -23,14 +21,16 @@ The spec covers six pieces of work that can be built and tested separately. This
 
 | Plan | Scope | Repository | Depends on | Blocked by spec decision |
 | --- | --- | --- | --- | --- |
-| **1. Converter core and swap-only route** (this document) | Crate, ownership and sudo, markets and signed terms, Pledge binding client, pricing adapters (STEAK and bLUNA; ampLUNA), quote, swap intake, deposit and mint value bound, fee inventory | steak-contracts | — | None for local build. Activation needs Plan 2 and decisions 1, 4 and 5 |
-| 2. Pledge Wasm binding | `WasmSnapshot` and `DepositPreview` queries implementing the proto in Task 4, accepted-query registration, gas bounds, preview-matches-deposit tests | pledge | Plan 1, Task 4 (wire contract) | Decision 1 (upgrade revision) |
+| **1. Converter core and swap-only route** (this document) | Crate, ownership and sudo, markets and signed terms, Pledge binding client, pricing adapters (STEAK and bLUNA; ampLUNA), quote, swap intake, deposit and mint value bound, fee inventory | steak-contracts | — | None for local build. Activation needs a chain running Plan 2 and decisions 1, 4 and 5 |
+| 2. Pledge Wasm binding (in rc7; maximum-pool gas still unmeasured, see below) | `WasmSnapshot` and `DepositPreview` queries implementing the proto in Task 4, accepted-query registration, gas bounds, preview-matches-deposit tests | pledge | Plan 1, Task 4 (wire contract) | Decision 1 (upgrade revision) |
 | 3. Delayed redemption and settlement | Claims, adapter queue and collect, share intervals, slash evidence, settlement order, refusal evidence, pause observations, recovery, expiry, `settlement_candidates`, `pending_batches`, combined withdrawals, suspension and retry, `reconcile_gaps`, write-off, late payment, `replace_adapter`. First target ampLUNA | steak-contracts | Plan 1; a qualified issuer: ampLUNA first; STEAK after Plan 5; bLUNA only if BackBone migrates | Decision 5; ampLUNA qualification (spec "Issuer readiness") |
 | 4. Liquidity, treasury and wind-down | `provide_fees`, `manage` with `force_cap`, `redeem_protocol_lst`, `return_to_treasury`, full balance buckets, treasury freezes, wind-down and retirement | steak-contracts | Plan 1; Plan 3 for `redeem_protocol_lst` | Decisions 2 and 4 |
 | 5. STEAK hub issuer upgrade | Remove `WithdrawUnbondedAdmin`, or refuse it when the beneficiary is a converter; optionally delete zero-value retained requests. Covers bLUNA only if BackBone migrates its hub | steak-contracts (`contracts/hub`) | — | Separate approval required (spec "Issuer readiness") |
 | 6. Pledge-2 rehearsal qualification | Deployment record, seed, chain anchor verification, gas measurement, live route runs per spec "Acceptance evidence" | ops | Plans 1 and 2; then 3 to 5 per route | All five decisions |
 
 Plan 1 ships the only route the spec allows without a qualified issuer: "A market with only pricing and a qualified pair may launch swap-only after passing the chain checks." Every market starts with holder and protocol redemption disabled, and `redeem_only` reverts. The owner's direction is to ship this route first. Until delayed redemption exists, a holder who does not want the sale price can unbond at the issuer's hub, then deposit the LUNA into Pledge directly.
+
+**Pledge binding status (22 December 2026).** The rc7 release branch at `5b3f80826dea403c1b36b48152b9bdbf6355b9f2` implements `WasmSnapshot`, `DepositPreview` and their Wasm allowlist entries. Six focused tests passed locally against identical binding code at `d296513665ed0bd96cc6675a71fa2dcedae6db9e`; the release commit's full liquid-staking keeper and custom-query CI tests also passed. This closes the missing-query blocker. It establishes preview/deposit agreement for the tested cases, discarded preview state and gas enforcement, but does not establish a complete-route gas bound. Plan 6 still needs the actual converter's swap, deposit and payout, a forced post-deposit failure proving whole-transaction rollback, and representative maximum-pool gas measurements. No installed node or deployed binary was verified. See [inspection scope, source references and test evidence](../../evidence/2026-12-22-pledge-rc7-binding.md).
 
 **Issuer findings (21 December 2026).** These replace the spec's earlier readiness reasoning:
 - **Withdrawal work is bounded.** Both hub families merge requests per (batch, beneficiary). A beneficiary holds at most one entry per batch, plus, on hub 3.0.23 only, at most one retained zero-value entry per written-down batch, so strangers queueing unbonds that name the converter cannot inflate its withdrawal scan. Evidence: `contracts/hub/src/testing/unbond_bound.rs` and `docs/evidence/2026-12-21-pledge-2-unbond-merge.md`. Still open: `withdraw_unbonded` gas once batches 383 and 524 mature, around 11 January 2027.
@@ -84,7 +84,7 @@ contracts/lst-adapter-eris/
   src/tests.rs
 contracts/lst-to-xluna/
   Cargo.toml
-  proto/binding.proto   # wire contract for Plan 2 (Task 4)
+  proto/binding.proto   # wire contract, implemented by Pledge rc7 (Task 4)
   src/lib.rs
   src/contract.rs       # entry points: instantiate, execute, sudo, reply, query, migrate
   src/error.rs          # ContractError
@@ -327,8 +327,8 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 - Modify: `src/testing/querier.rs` (add `MockPledge` serving Stargate paths)
 
 **Interfaces:**
-- Produces the wire contract. Plan 2 implements it in Pledge exactly as written. Stargate paths:
-  - `/phoenix.liquidstaking.v1.Query/WasmSnapshot`: `QueryWasmSnapshotRequest {}` returns `QueryWasmSnapshotResponse { bond_denom, receipt_denom, delegator_address, reported_backing: string(Int), b_safe: string(Int), supply: string(Int), paused: bool, deposits_disabled: bool, pool_cap: string(Int) /* "" when uncapped */, rewards_held: string(Int) /* rewards waiting for validator headroom */, epoch: EpochCapacity, height: int64 }`
+- Produces the wire contract. Pledge rc7 implements it as written (Plan 2). Stargate paths:
+  - `/phoenix.liquidstaking.v1.Query/WasmSnapshot`: `QueryWasmSnapshotRequest {}` returns `QueryWasmSnapshotResponse { bond_denom, receipt_denom, delegator_address, reported_backing: string(Int), b_safe: string(Int), supply: string(Int), paused: bool, deposits_disabled: bool, pool_cap: string(Int) /* uluna of backing; "" when uncapped */, rewards_held: string(Int) /* rewards waiting for validator headroom */, epoch: EpochCapacity, height: int64 }`
   - `EpochCapacity { epoch: uint64, supply_at_boundary: string(Int), max_epoch_mint_bps: uint32, max_epoch_mint_floor: string(Int), minted: string(Int), allowance: string(Int) }`
   - `/phoenix.liquidstaking.v1.Query/DepositPreview`: `QueryDepositPreviewRequest { depositor: string, amount: string(Int) }` returns `QueryDepositPreviewResponse { snapshot: QueryWasmSnapshotResponse, ok: bool, codespace: string, code: uint32, requested: string(Int) /* "" when not computed */, b_hat: string(Int), s_hat: string(Int), rate_ceil_bps: string(Int) /* ceil(10_000×E/S) */ }`. Here `requested` is X on success, and the pre-limit count on code 8.
 - Produces Rust types and functions:
@@ -364,7 +364,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 
 - [ ] **Step 2: Run `cargo test -p pfc-lst-to-xluna pledge`** and confirm it fails.
 
-- [ ] **Step 3: Write `proto/binding.proto` and implement `pledge/`.** Use `#[derive(prost::Message)]` structs in `wire.rs`, written by hand, with no build script. Parse `Int` strings into `Uint128`; anything negative or malformed is an error.
+- [ ] **Step 3: Write `proto/binding.proto` and implement `pledge/`.** Use `#[derive(prost::Message)]` structs in `wire.rs` for requests and `MsgDeposit`, written by hand, with no build script. Query responses are serde structs: wasmd converts an accepted Stargate response to proto JSON before the contract sees it. Parse `Int` strings into `Uint128`; anything negative or malformed is an error.
 
 - [ ] **Step 4: Run `cargo test -p pfc-lst-to-xluna pledge`** and confirm it passes.
 
@@ -387,12 +387,13 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
   - `RateUpdateResponse { live: bool, height: Option<u64>, time: Option<u64> }`
 - Produces (adapter contract):
   - `InstantiateMsg { hub: String, token: String }`
-  - `RedemptionValue` computes `floor(amount × total_native / total_usteak)` from the hub's `QueryMsg::State {}`, which prices from live delegations.
-  - It returns `StdError` when `total_usteak == 0` or `total_native == 0`, even though the hub reports rate 1 at zero supply.
+  - `RedemptionValue` computes `floor(amount × total_native / pricing_supply)` from the hub's `QueryMsg::State {}`. Recover `pricing_supply` as the unique integer consistent with the rounded exchange rate and no greater than `total_usteak`; see the adapter README for the bounds.
+  - It returns `StdError` for empty backing or supply, a zero rate, or inconsistent or ambiguous pricing supply. Multiplying the rounded rate by the input is not an exact substitute.
+  - Instantiation fails unless the hub's `Config` names `token` and stakes `uluna`. The Eris adapter checks the token the same way.
   - `RateUpdate` returns `live: true`, `height: None` and `time: None`.
   - `redemption_supported` is `false` in Plan 1. Plan 5 may enable it for STEAK; bLUNA stays `false` unless BackBone migrates.
 - **One adapter serves STEAK and bLUNA.** bLUNA's hub is `steak-hub` 3.0.16, whose `StateResponse` (tag `v3.0.16`, `def0b49`, `packages/steak/src/hub.rs`) has the same fields: `total_usteak`, `total_native`, `exchange_rate`, `unlocked_coins`. A live `{"state":{}}` query against the bLUNA hub on Pledge-2 and mainnet returns exactly those four fields. Deploy one instance per market, with its own `hub` and `token`.
-- Note: in the current hub, `total_usteak` includes swept shares that are due, while the hub prices excluding them. 3.0.16 has no swept shares, and sums delegations only to its listed validators. Both effects can only understate V. That is conservative, because it lowers F. Record both as qualification notes in the adapter's README.
+- Review correction: the current hub excludes swept shares due for burning when pricing. The adapter must do the same: understating V lowers F and weakens seller protection. The 3.0.16 hub has no swept shares and sums delegations only to listed validators; qualification must verify that no relevant backing is omitted.
 
 - [ ] **Step 1: Write the failing tests** in `contracts/lst-adapter-steak/src/tests.rs`. They mock the hub's `State` response.
 
@@ -476,6 +477,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 - Produces:
   - `OwnerMsg::RegisterMarket { asset: AssetRef, adapter: String, pair: String, decimals: u8, pricing: bool, params: MarketParams }`
   - `OwnerMsg::SetLimits { asset: String, params: MarketParams }`
+  - `OwnerMsg::SetPricing { asset: String, enabled: bool }`. Enables or disables sales, so a market registered with `pricing: false` can open later. It always advances `terms_version` and leaves the pause and module fault alone.
   - `MarketParams { swap_tolerance_bps: u16, min_luna_margin_bps: u16, max_rate_age: Option<u64>, keeper_tip: Uint128, abandon_after: u64, min_claim_luna: Uint128, r_max: Decimal, n_val: u32, force_cap: Uint128, force_window: u64 }`
   - `state::Market { asset: AssetRef, adapter: Addr, adapter_code_id: u64, issuer: Addr, pair: Addr, lp: AssetRef, decimals: u8, qualified: Qualifications, params: MarketParams, terms_version: u64, paused: bool, module_fault: bool }`
   - `Qualifications { pricing: bool, holder_redemption: bool, protocol_redemption: bool }`. Plan 1 always stores both redemption flags as `false`; no message in Plan 1 can set them.
@@ -650,7 +652,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
   - `sale::dispatch_swap(market: &Market, op: &ActiveOp, sim_return: Uint128) -> Result<SubMsg, ContractError>`.
     - For CW20: `Cw20ExecuteMsg::Send` to the pair with `Cw20HookMsg::Swap`.
     - For native: `PairExecuteMsg::Swap` with the funds attached.
-    - Always set `belief_price = Decimal::from_ratio(r, sim_return)` and `max_spread = 1 − min_out / sim_return`, capped at Astroport's 0.5. Set `to: None`.
+    - Always set `belief_price = ceil(r × 10^18 / sim_return) / 10^18` and `max_spread = 1 − min_out / sim_return`, capped at Astroport's 0.5. Round the belief price upward so the pair never expects more than the simulation promised; the measured output still enforces `min_out` exactly. Set `to: None`.
     - Use `ReplyOn::Success`.
   - `sale::on_swap_reply(deps, env) -> Result<Response, ContractError>`:
     1. `d = luna_now − luna_before`, using checked subtraction.
@@ -658,7 +660,7 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
     3. Compute `(m, p)` and require `p ≥ min_claim_luna`, or fail with `BelowMinClaim`.
     4. Run a fresh `query_preview(p)`. It must be `Success` with `x ≥ min_xluna` and `value_bound_ok(x, b_hat, s_hat, p)`, or fail with `PreviewRejected`.
     5. Re-check `module_fault`.
-    6. Set `op.p` and `op.operation_id = format!("lst2x-{}-{}", env.contract.address, op.id)`.
+    6. Set `op.p`. `op.operation_id` is `format!("lst2x-{}", op.id)`: Pledge scopes IDs to the signer and refuses more than 64 bytes, so a contract address does not fit.
     7. Return a `SubMsg::reply_on_success(deposit_msg(contract, contract, p, min_xluna, env.block.height + 1, &op_id), REPLY_DEPOSIT)`.
   - `REPLY_DEPOSIT: u64 = 2`
 - The contract never queues redemption after an attempted swap. Any error here reverts the whole transaction, including the original LST transfer.

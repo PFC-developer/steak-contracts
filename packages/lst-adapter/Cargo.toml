@@ -1,0 +1,12 @@
+[package]
+name = "pfc-lst-adapter"
+version = "0.1.0"
+authors = ["PFC <pfc-validator@protonmail.com>"]
+edition = "2021"
+description = "Query interface between the LST to xLUNA converter and its issuer adapters"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/PFC-developer/steak-contracts"
+
+[dependencies]
+cosmwasm-schema = "1.5.8"
+cosmwasm-std = "1.5.8"

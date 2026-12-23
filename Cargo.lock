@@ -671,6 +671,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "pfc-lst-adapter"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+]
+
+[[package]]
+name = "pfc-lst-adapter-eris"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw2 1.1.2",
+ "pfc-lst-adapter",
+ "serde",
+]
+
+[[package]]
+name = "pfc-lst-adapter-steak"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw2 1.1.2",
+ "pfc-lst-adapter",
+ "pfc-steak",
+ "serde",
+]
+
+[[package]]
+name = "pfc-lst-to-xluna"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "cw2 1.1.2",
+ "cw20 1.1.2",
+ "pfc-lst-adapter",
+ "pfc-lst-adapter-steak",
+ "prost",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "pfc-steak"
 version = "3.0.23"
 dependencies = [

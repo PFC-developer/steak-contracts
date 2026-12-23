@@ -1,0 +1,20 @@
+[package]
+name = "pfc-lst-adapter-steak"
+version = "0.1.0"
+authors = ["PFC <pfc-validator@protonmail.com>"]
+edition = "2021"
+description = "Prices STEAK and bLUNA for the LST to xLUNA converter from the issuing steak-hub"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/PFC-developer/steak-contracts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cosmwasm-schema = "1.5.8"
+cosmwasm-std = "1.5.8"
+cw2 = "1.1.2"
+cw-storage-plus = "1.2.0"
+pfc-lst-adapter = { path = "../../packages/lst-adapter" }
+pfc-steak = { path = "../../packages/steak" }
+serde = { version = "1.0.210", default-features = false, features = ["derive"] }

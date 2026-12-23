@@ -10,6 +10,16 @@ format:
 test:
   cargo test
 
+# Local wasm build. Pinned to Rust 1.78: linking the contracts for wasm fails on current stable.
+# Arguments go to cargo, e.g. `just wasm -p pfc-lst-to-xluna`; the default is every crate.
+wasm *args='--workspace':
+  cargo +1.78.0 build --release --locked --lib --target wasm32-unknown-unknown {{args}}
+
+# Build the converter and its adapters, then check them as the chain would.
+check-xluna: (wasm "-p" "pfc-lst-to-xluna" "-p" "pfc-lst-adapter-steak" "-p" "pfc-lst-adapter-eris")
+  cosmwasm-check target/wasm32-unknown-unknown/release/pfc_lst_*.wasm
+  python3 scripts/check-wasm-locals.py target/wasm32-unknown-unknown/release/pfc_lst_*.wasm
+
 optimize:
   docker run --rm -v "$(pwd)":/code \
     --mount type=volume,source="$(basename "$(pwd)")_cache",target=/target \
