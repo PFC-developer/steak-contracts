@@ -1,6 +1,7 @@
 # changelog
 
 ## lst-to-xluna 0.1.0 (unreleased)
+* migrate the original stored config when upgrading: remove the retired treasury field, initialize an absent pauser to none, and preserve all other settings and state; reject missing or malformed config before accepting the migration
 * add an optional `pauser` that can pause conversions but not resume them; the owner or governance changes it with `SetPauser`
 * remove the unused `treasury` setting: surplus LUNA will go to the community pool, which needs no address
 * a sale must return at least 95% of the LST's redemption value, lowered from 99%: on 22 December 2026 ampLUNA sold for 97.7% on mainnet, so no sale would have qualified

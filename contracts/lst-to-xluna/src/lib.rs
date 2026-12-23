@@ -5,6 +5,7 @@ pub mod error;
 pub mod intake;
 pub mod markets;
 pub mod math;
+mod migration;
 pub mod msg;
 pub mod ownership;
 pub mod pledge;

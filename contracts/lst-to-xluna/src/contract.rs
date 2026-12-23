@@ -6,7 +6,7 @@ use cw2::{ensure_from_older_version, set_contract_version};
 use crate::{
     chain::assert_chain,
     error::ContractError,
-    intake, markets,
+    intake, markets, migration,
     msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, MigrateMsg, OwnerMsg, QueryMsg, SudoMsg},
     ownership, queries, quote, sale,
     state::{
@@ -126,15 +126,17 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
     }
 }
 
-/// Move to newer code on the same chain, leaving all state as it is.
+/// Move to newer code on the same chain, normalizing legacy config and preserving other state.
 #[entry_point]
 pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
     assert_chain(&env)?;
     if ACTIVE_OP.exists(deps.storage) {
         return Err(ContractError::OperationInProgress {});
     }
+    let config = migration::load_config(deps.storage)?;
     // Refuses another contract's state and any downgrade.
     let from = ensure_from_older_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    CONFIG.save(deps.storage, &config)?;
 
     Ok(Response::new()
         .add_attribute("action", "lst2x/migrate")
