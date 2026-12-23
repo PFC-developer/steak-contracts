@@ -34,7 +34,6 @@ pub fn instantiate(
     })?;
 
     CONFIG.save(deps.storage, &Config {
-        treasury: deps.api.addr_validate(&msg.treasury)?,
         governance: deps.api.addr_validate(&msg.governance)?,
         astroport_factory: deps.api.addr_validate(&msg.astroport_factory)?,
         pledge: msg.pledge,

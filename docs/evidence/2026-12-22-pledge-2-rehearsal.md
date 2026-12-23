@@ -7,7 +7,7 @@ The optimized converter sold ampLUNA for xLUNA on Pledge-2, through the live hub
 - Chain `pledgeway-rehearsal-1`, `v2.23.3-rc7` at `5ced1c4b7cd46ab93c16fc2a19f0267dd892eb78`. Its source tree is identical to `5b3f8082`, used in the [local rehearsal](2026-12-22-local-rehearsal.md).
 - Contracts: `just optimize` at `4d2216e`. The code hashes on chain match that build and the local rehearsal.
 - Proposal 4874 added the seven bonded validators to the pool with equal weight, and let the test account upload code. The roster became active at the epoch that opened at 22:44 UTC.
-- The test account is owner and treasury, the governance module is governance, and the minimum pool backing is 100 LUNA. These are rehearsal values. The pool was seeded with 1,000 LUNA.
+- The test account is owner and treasury, the governance module is governance, and the minimum pool backing is 100 LUNA. These are rehearsal values. The pool was seeded with 1,000 LUNA. The treasury setting, which nothing used, was removed after this run.
 - Script: `scripts/rehearsal/check-xluna-pledge2`.
 
 | Contract | Code | Address |

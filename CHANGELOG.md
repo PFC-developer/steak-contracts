@@ -1,6 +1,7 @@
 # changelog
 
 ## lst-to-xluna 0.1.0 (unreleased)
+* remove the unused `treasury` setting: surplus LUNA will go to the community pool, which needs no address
 * a sale must return at least 95% of the LST's redemption value, lowered from 99%: on 22 December 2026 ampLUNA sold for 97.7% on mainnet, so no sale would have qualified
 * new `contracts/lst-to-xluna`: converts a supported LST to native xLUNA in one transaction, by selling it through Astroport and depositing the LUNA into Pledge. Swap-only; redemption through the issuer is not available. Pledge rc7 implements the required queries in `proto/binding.proto`; actual converter execution, whole-transaction rollback and complete-route gas still need rehearsal qualification. Runs only on `pledgeway-rehearsal-1` by default. See [rc7 verification evidence](docs/evidence/2026-12-22-pledge-rc7-binding.md).
 * new query-only pricing adapters `contracts/lst-adapter-steak` (STEAK and bLUNA) and `contracts/lst-adapter-eris` (ampLUNA), sharing `packages/lst-adapter`

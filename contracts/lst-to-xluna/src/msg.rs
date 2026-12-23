@@ -11,7 +11,6 @@ pub struct InstantiateMsg {
     pub owner: String,
     /// Blocks a nominated owner has to accept.
     pub ownership_accept_window: u64,
-    pub treasury: String,
     pub governance: String,
     pub astroport_factory: String,
     pub pledge: PledgePin,

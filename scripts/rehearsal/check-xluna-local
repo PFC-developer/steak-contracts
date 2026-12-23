@@ -401,7 +401,7 @@ def deploy(node):
     out = {}
     for variant, converter_code in (("real", local["pfc_lst_to_xluna"]), ("faulty", faulty)):
         converter = node.create(converter_code, {
-            "owner": owner, "ownership_accept_window": 1_000, "treasury": owner, "governance": owner,
+            "owner": owner, "ownership_accept_window": 1_000, "governance": owner,
             "astroport_factory": factory, "min_pool_backing": str(1_000 * LUNA),
             "pledge": {"bond_denom": "uluna", "receipt_denom": "uxluna",
                        "delegator_address": pool["delegator_address"]},

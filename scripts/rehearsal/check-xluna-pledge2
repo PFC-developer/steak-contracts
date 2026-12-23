@@ -122,7 +122,7 @@ def deploy():
     # A converter accepts an adapter for one market only. The faulty one needs just ampLUNA.
     for variant, code, names in (("real", "pfc_lst_to_xluna", ("ampLUNA", "bLUNA")), ("faulty", "faulty", ("ampLUNA",))):
         converter = create(record["codes"][code], {
-            "owner": me, "ownership_accept_window": 1_000, "treasury": me, "governance": GOV,
+            "owner": me, "ownership_accept_window": 1_000, "governance": GOV,
             "astroport_factory": FACTORY, "min_pool_backing": str(100 * LUNA),
             "pledge": {"bond_denom": "uluna", "receipt_denom": "uxluna", "delegator_address": pool["delegator_address"]},
             "approved_adapters": [{"code_id": record["codes"][LSTS[n]["adapter"]], "version": "0.1.0"} for n in LSTS],
