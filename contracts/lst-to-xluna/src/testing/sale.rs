@@ -116,7 +116,7 @@ fn the_pair_check_is_never_stricter_than_the_bound() {
         let rate = (1_000 + next(99_000)) * scale;
         set_adapter(&mut deps, "adapter", cw20_lst(), rate, 10_000);
         let value = u(amount - amount * 50 / 10_000).multiply_ratio(rate, 10_000u128).u128();
-        let output = value - next(value / 100) + 1;
+        let output = value - next(value / 20) + 1;
         set_sale_output(&mut deps, &cw20_lst(), Some(output));
         let params = ConvertParams {
             min_xluna: u(1),

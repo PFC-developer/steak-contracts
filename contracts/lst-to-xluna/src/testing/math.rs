@@ -14,11 +14,11 @@ fn u(amount: u128) -> Uint128 {
 fn eighty_lst_example() {
     assert_eq!(fee_legs_input(u(80_000_000)).unwrap(), (u(400_000), u(79_600_000)));
     assert_eq!(fee_legs_proceeds(u(99_500_000)).unwrap(), (u(497_500), u(99_002_500)));
-    assert_eq!(fee_legs_proceeds(u(98_505_000)).unwrap(), (u(492_525), u(98_012_475)));
-    assert_eq!(redemption_floor(u(99_500_000)).unwrap(), u(98_505_000));
+    assert_eq!(fee_legs_proceeds(u(94_525_000)).unwrap(), (u(472_625), u(94_052_375)));
+    assert_eq!(redemption_floor(u(99_500_000)).unwrap(), u(94_525_000));
     assert_eq!(quote_bound(u(99_500_000), 50).unwrap(), u(99_002_500));
-    assert_eq!(min_sale_output(u(98_505_000), u(99_002_500)), u(99_002_500));
-    assert_eq!(min_sale_output(u(99_002_500), u(98_505_000)), u(99_002_500));
+    assert_eq!(min_sale_output(u(94_525_000), u(99_002_500)), u(99_002_500));
+    assert_eq!(min_sale_output(u(99_002_500), u(94_525_000)), u(99_002_500));
 }
 
 #[test]
@@ -27,8 +27,8 @@ fn fees_round_down_and_bounds_round_up() {
     assert_eq!(fee_legs_input(u(199)).unwrap(), (u(0), u(199)));
     assert_eq!(fee_legs_input(u(200)).unwrap(), (u(1), u(199)));
     assert_eq!(fee_legs_proceeds(u(399)).unwrap(), (u(1), u(398)));
-    // 101 × 0.99 = 99.99 and 101 × 0.995 = 100.495
-    assert_eq!(redemption_floor(u(101)).unwrap(), u(100));
+    // 101 × 0.95 = 95.95 and 101 × 0.995 = 100.495
+    assert_eq!(redemption_floor(u(101)).unwrap(), u(96));
     assert_eq!(quote_bound(u(101), 50).unwrap(), u(101));
 }
 

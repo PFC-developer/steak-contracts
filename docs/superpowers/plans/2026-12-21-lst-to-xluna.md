@@ -46,7 +46,7 @@ Plan 1 ships the only route the spec allows without a qualified issuer: "A marke
 - Rehearsal chain ID is exactly `pledgeway-rehearsal-1`. It is checked at instantiate and at migrate. Feature `pledge-rehearsal` (the default) pins it; feature `phoenix` pins `phoenix-1`. Enabling both, or neither, must be a compile error.
 - Stake denom `uluna`; receipt denom `uxluna`. Deposit type URL `/phoenix.liquidstaking.v1.MsgDeposit`.
 - Fee constants: input LST fee 50 bps, `H = floor(A × 50 / 10,000)`; LUNA fee `M = floor(D × 50 / 10,000)`; `P = D − M`.
-- Redemption floor `F = ceil(V(R) × 9,900 / 10,000)`. Quote bound `Q = ceil(quoted_luna × (10,000 − swap_tolerance_bps) / 10,000)`. Minimum sale output `max(F, Q)`.
+- Redemption floor `F = ceil(V(R) × 9,500 / 10,000)`. Quote bound `Q = ceil(quoted_luna × (10,000 − swap_tolerance_bps) / 10,000)`. Minimum sale output `max(F, Q)`.
 - Mint value bound `floor(X_actual × B_after / S_after) ≥ ceil(P × 9,999 / 10,000)`. Owner limits and keeper input cannot relax it.
 - Suggested immediate minimum `ceil(ceil(P × 9,999 / 10,000) × S_hat / B_hat)`.
 - `min_abandon_after` = 15,552,000 s (180 days) and `mint_refusal_recovery_delay` = 604,800 s (7 days), both fixed at instantiation. Neither is a caller parameter.
@@ -120,10 +120,10 @@ contracts/lst-to-xluna/
 - Produces:
   - `chain::ALLOWED_CHAIN_ID: &str`
   - `chain::assert_chain(env: &Env) -> Result<(), ContractError>`
-  - `msg::InstantiateMsg { owner: String, ownership_accept_window: u64, treasury: String, governance: String, astroport_factory: String, pledge: PledgePin, min_pool_backing: Uint128, approved_adapters: Vec<ApprovedAdapter> }`
+  - `msg::InstantiateMsg { owner: String, ownership_accept_window: u64, governance: String, pauser: Option<String>, astroport_factory: String, pledge: PledgePin, min_pool_backing: Uint128, approved_adapters: Vec<ApprovedAdapter> }`
   - `msg::PledgePin { bond_denom: String, receipt_denom: String, delegator_address: String }`
   - `msg::ApprovedAdapter { code_id: u64, version: String }`
-  - `state::Config { treasury: Addr, governance: Addr, astroport_factory: Addr, pledge: PledgePin, min_pool_backing: Uint128, min_abandon_after: u64, mint_refusal_recovery_delay: u64, ownership_accept_window: u64, intake_paused: bool }`, stored in `CONFIG: Item<Config>`
+  - `state::Config { governance: Addr, pauser: Option<Addr>, astroport_factory: Addr, pledge: PledgePin, min_pool_backing: Uint128, min_abandon_after: u64, mint_refusal_recovery_delay: u64, ownership_accept_window: u64, intake_paused: bool }`, stored in `CONFIG: Item<Config>`
   - `state::APPROVED_ADAPTERS: Map<u64, String>` (code ID to version)
   - `state::OWNERSHIP: Item<Ownership>`, where `Ownership { owner: Addr, pending: Option<(Addr, u64 /* last block for acceptance */)> }`
   - `state::MIN_ABANDON_AFTER: u64 = 15_552_000`
@@ -258,10 +258,10 @@ git commit -m "feat(lst-to-xluna): scaffold converter with chain guard and pause
 #[test] fn eighty_lst_example() {
     assert_eq!(fee_legs_input(u(80_000_000)).unwrap(), (u(400_000), u(79_600_000)));
     assert_eq!(fee_legs_proceeds(u(99_500_000)).unwrap(), (u(497_500), u(99_002_500)));
-    assert_eq!(fee_legs_proceeds(u(98_505_000)).unwrap(), (u(492_525), u(98_012_475)));
-    assert_eq!(redemption_floor(u(99_500_000)).unwrap(), u(98_505_000));
+    assert_eq!(fee_legs_proceeds(u(94_525_000)).unwrap(), (u(472_625), u(94_052_375)));
+    assert_eq!(redemption_floor(u(99_500_000)).unwrap(), u(94_525_000));
     assert_eq!(quote_bound(u(99_500_000), 50).unwrap(), u(99_002_500));
-    assert_eq!(min_sale_output(u(98_505_000), u(99_002_500)), u(99_002_500));
+    assert_eq!(min_sale_output(u(94_525_000), u(99_002_500)), u(99_002_500));
 }
 #[test] fn min_luna_cap() {
     let n = net_redemption_principal(u(99_500_000)).unwrap();

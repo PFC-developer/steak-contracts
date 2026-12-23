@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Build a converter that always fails its last check after the deposit has minted, to prove that a
+# late failure undoes the whole transaction. It works on a temporary copy. Never deploy the result.
+set -euo pipefail
+if [[ $# != 1 ]]; then
+  echo "usage: build-faulty-converter OUTPUT.wasm" >&2
+  exit 2
+fi
+root=$(cd "$(dirname "$0")/../.." && pwd)
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+(cd "$root" && tar -cf - Cargo.toml Cargo.lock contracts packages) | tar -xf - -C "$copy"
+python3 - "$copy/contracts/lst-to-xluna/src/sale.rs" <<'PATCH'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+check = "    if !value_bound_ok(x, pool.b_safe, pool.supply, op.p)? {\n        return Err(ContractError::ValueBoundFailed {});\n"
+assert source.count(check) == 1, "the check after the deposit has changed; update this script"
+path.write_text(source.replace(check, """    if !value_bound_ok(x, pool.b_safe, pool.supply, op.p)? || !x.is_zero() {
+        return Err(ContractError::PreviewRejected {
+            reason: format!("forced after minting {x}"),
+        });
+"""))
+PATCH
+# Strip debug names, as the optimizer does; the chain refuses the raw build for its size.
+RUSTFLAGS="-C link-arg=-s" CARGO_TARGET_DIR="$root/target/faulty" cargo +1.78.0 build --release --locked --lib \
+  --target wasm32-unknown-unknown --manifest-path "$copy/Cargo.toml" -p pfc-lst-to-xluna
+cp "$root/target/faulty/wasm32-unknown-unknown/release/pfc_lst_to_xluna.wasm" "$1"

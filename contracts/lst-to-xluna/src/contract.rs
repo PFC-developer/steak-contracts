@@ -6,7 +6,7 @@ use cw2::{ensure_from_older_version, set_contract_version};
 use crate::{
     chain::assert_chain,
     error::ContractError,
-    intake, markets,
+    intake, markets, migration,
     msg::{ApprovedAdapter, ExecuteMsg, InstantiateMsg, MigrateMsg, OwnerMsg, QueryMsg, SudoMsg},
     ownership, queries, quote, sale,
     state::{
@@ -34,8 +34,8 @@ pub fn instantiate(
     })?;
 
     CONFIG.save(deps.storage, &Config {
-        treasury: deps.api.addr_validate(&msg.treasury)?,
         governance: deps.api.addr_validate(&msg.governance)?,
+        pauser: msg.pauser.map(|pauser| deps.api.addr_validate(&pauser)).transpose()?,
         astroport_factory: deps.api.addr_validate(&msg.astroport_factory)?,
         pledge: msg.pledge,
         min_pool_backing: msg.min_pool_backing,
@@ -76,7 +76,12 @@ pub fn execute(
             ownership::cancel(deps)
         },
         ExecuteMsg::Owner(msg) => {
-            ownership::assert_owner(deps.storage, &info.sender)?;
+            match msg {
+                OwnerMsg::Pause {
+                    ..
+                } => ownership::assert_can_pause(deps.storage, &info.sender)?,
+                _ => ownership::assert_owner(deps.storage, &info.sender)?,
+            }
             execute_owner(deps, env, msg)
         },
         ExecuteMsg::Receive(msg) => intake::receive(deps, env, info, msg),
@@ -121,15 +126,17 @@ pub fn sudo(deps: DepsMut, env: Env, msg: SudoMsg) -> Result<Response, ContractE
     }
 }
 
-/// Move to newer code on the same chain, leaving all state as it is.
+/// Move to newer code on the same chain, normalizing legacy config and preserving other state.
 #[entry_point]
 pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
     assert_chain(&env)?;
     if ACTIVE_OP.exists(deps.storage) {
         return Err(ContractError::OperationInProgress {});
     }
+    let config = migration::load_config(deps.storage)?;
     // Refuses another contract's state and any downgrade.
     let from = ensure_from_older_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    CONFIG.save(deps.storage, &config)?;
 
     Ok(Response::new()
         .add_attribute("action", "lst2x/migrate")
@@ -154,8 +161,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
     Ok(res?)
 }
 
-/// Run an owner action. The caller checks authority: `execute` requires the owner, and only the
-/// chain can reach `sudo`.
+/// Run an owner action. The caller checks authority: `execute` requires the owner, or for a pause
+/// the pauser, and only the chain can reach `sudo`.
 pub fn execute_owner(deps: DepsMut, _env: Env, msg: OwnerMsg) -> Result<Response, ContractError> {
     match msg {
         OwnerMsg::Pause {
@@ -180,6 +187,9 @@ pub fn execute_owner(deps: DepsMut, _env: Env, msg: OwnerMsg) -> Result<Response
             asset,
             enabled,
         } => markets::set_pricing(deps, asset, enabled),
+        OwnerMsg::SetPauser {
+            pauser,
+        } => set_pauser(deps, pauser),
     }
 }
 
@@ -201,6 +211,18 @@ fn set_paused(
         "lst2x/resume"
     };
     Ok(Response::new().add_attribute("action", action))
+}
+
+fn set_pauser(deps: DepsMut, pauser: Option<String>) -> Result<Response, ContractError> {
+    let pauser = pauser.map(|pauser| deps.api.addr_validate(&pauser)).transpose()?;
+    let response = Response::new()
+        .add_attribute("action", "lst2x/set_pauser")
+        .add_attribute("pauser", pauser.as_ref().map_or("none", |pauser| pauser.as_str()));
+    CONFIG.update(deps.storage, |mut config| -> Result<_, ContractError> {
+        config.pauser = pauser;
+        Ok(config)
+    })?;
+    Ok(response)
 }
 
 fn approve_adapter(

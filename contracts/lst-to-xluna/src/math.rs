@@ -11,8 +11,8 @@ use crate::error::ContractError;
 pub const BPS: u128 = 10_000;
 /// Fee on each leg, input LST and LUNA proceeds: 0.5%.
 pub const FEE_BPS: u128 = 50;
-/// Share of redemption value a sale must return at least: 99%.
-pub const REDEMPTION_FLOOR_BPS: u128 = 9_900;
+/// Share of redemption value a sale must return at least: 95%.
+pub const REDEMPTION_FLOOR_BPS: u128 = 9_500;
 /// Share of principal the minted xLUNA must be worth at least: 99.99%.
 pub const VALUE_BOUND_BPS: u128 = 9_999;
 

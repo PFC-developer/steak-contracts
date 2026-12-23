@@ -11,8 +11,9 @@ pub struct InstantiateMsg {
     pub owner: String,
     /// Blocks a nominated owner has to accept.
     pub ownership_accept_window: u64,
-    pub treasury: String,
     pub governance: String,
+    /// May pause intake, and nothing else. The owner can change it with `SetPauser`.
+    pub pauser: Option<String>,
     pub astroport_factory: String,
     pub pledge: PledgePin,
     /// Pool backing below which the converter does not price conversions.
@@ -77,7 +78,8 @@ pub struct ConvertParams {
 /// `SudoMsg::Owner`.
 #[cw_serde]
 pub enum OwnerMsg {
-    /// Stop intake for one market, or for all of them when `asset` is absent.
+    /// Stop intake for one market, or for all of them when `asset` is absent. Also open to the
+    /// pauser.
     Pause {
         asset: Option<String>,
     },
@@ -106,6 +108,10 @@ pub enum OwnerMsg {
     SetPricing {
         asset: String,
         enabled: bool,
+    },
+    /// Replace the pauser, or remove it when absent.
+    SetPauser {
+        pauser: Option<String>,
     },
 }
 

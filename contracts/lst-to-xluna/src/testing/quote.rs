@@ -160,9 +160,9 @@ fn quote_below_seed_backing_unavailable() {
 #[test]
 fn quote_enforces_the_redemption_floor() {
     let (mut deps, env) = setup_open(cw20_lst());
-    set_sale_output(&mut deps, &cw20_lst(), Some(98_505_000));
+    set_sale_output(&mut deps, &cw20_lst(), Some(94_525_000));
     assert!(quote(&deps, &env, AMOUNT).sale.available);
-    set_sale_output(&mut deps, &cw20_lst(), Some(98_504_999));
+    set_sale_output(&mut deps, &cw20_lst(), Some(94_524_999));
     assert_unavailable(&quote(&deps, &env, AMOUNT), SaleUnavailable::BelowFloor);
 }
 

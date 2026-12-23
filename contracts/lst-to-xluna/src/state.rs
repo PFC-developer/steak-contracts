@@ -28,8 +28,9 @@ pub const POOL_GENERATION: Item<u64> = Item::new("pool_generation");
 
 #[cw_serde]
 pub struct Config {
-    pub treasury: Addr,
     pub governance: Addr,
+    /// May pause intake, and nothing else.
+    pub pauser: Option<Addr>,
     pub astroport_factory: Addr,
     pub pledge: PledgePin,
     pub min_pool_backing: Uint128,

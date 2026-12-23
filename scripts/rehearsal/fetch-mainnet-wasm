@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Download the mainnet contracts the local rehearsal runs against, checked against pinned hashes.
+
+usage: fetch-mainnet-wasm DIRECTORY
+"""
+import base64
+import hashlib
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+LCD = "https://terra-api.polkachu.com"
+# Code IDs on phoenix-1, read on 22 December 2026 from the contracts named here.
+CODES = {
+    12: ("ampLUNA token, cw20-base 0.13.2", "2515a4c5ee20b0c8b655fcfe664b583242b82aac1ef85c9295694223a5347ed1"),
+    69: ("Astroport LP token", "7b57fe7a4ef418a7be7d3bb7bfbba3d9a258dff25bce62fe4e4df558be33aa14"),
+    88: ("bLUNA token, cw20-base 0.13.4", "f9bb961bc525c0fa948ea59ad0597d20dc65cd66573e966e2b2c50353ee7dca8"),
+    428: ("Astroport stable pair 1.0.0-fix1", "f6acaf41d2730d709d1c57562b754553a67a632f13d94875b71d5633de038a13"),
+    2726: ("Eris hub 1.8.0", "97ce00513d6913bc78470f85032854c034e6785967c530f168ed1895cba711a1"),
+    3108: ("Astroport factory 1.8.0", "363b4859ac08d9acbf2387b864cf74d3f7954ac34b52acae9d9d71c6fdde1dd1"),
+    3109: ("Astroport coin registry 1.1.0", "ef3ea4ad2e4f671a4843827dab7bf8e6ed1075d9adc487671e9b24e551d21eac"),
+    3116: ("bLUNA hub, steak-hub 3.0.16", "ced9a372d8e79d9f053f3d338dcadc81f64ecce9cfdc133fea4d34eb17963d91"),
+    4101: ("Astroport concentrated pair 1.2.18", "245c887ab726cd64e34fedf7283c50f1701a41700895ccf73be14e916b85dc94"),
+}
+
+
+def fetch(target, code_id):
+    name, expected = CODES[code_id]
+    path = target / f"code-{code_id}.wasm"
+    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        request = Request(f"{LCD}/cosmwasm/wasm/v1/code/{code_id}", headers={"User-Agent": "curl/8"})
+        with urlopen(request, timeout=60) as response:
+            code = base64.b64decode(json.load(response)["data"])
+        if hashlib.sha256(code).hexdigest() != expected:
+            raise SystemExit(f"code {code_id} ({name}) does not match its pinned hash")
+        path.write_bytes(code)
+    return f"ok {path} {name}"
+
+
+if len(sys.argv) != 2:
+    raise SystemExit(__doc__)
+directory = Path(sys.argv[1])
+directory.mkdir(parents=True, exist_ok=True)
+with ThreadPoolExecutor(3) as pool:
+    for line in pool.map(lambda code_id: fetch(directory, code_id), CODES):
+        print(line)

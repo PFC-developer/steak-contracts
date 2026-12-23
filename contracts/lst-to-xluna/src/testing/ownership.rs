@@ -1,11 +1,11 @@
 use cosmwasm_std::{Addr, Env, Event, Order, Response, StdResult, testing::mock_info};
 
-use super::helpers::{MockDeps, setup};
+use super::helpers::{LST, MockDeps, cw20_lst, default_params, setup, setup_open};
 use crate::{
     contract::{execute, sudo},
     error::ContractError,
     msg::{ExecuteMsg, OwnerMsg, SudoMsg},
-    state::{APPROVED_ADAPTERS, CONFIG, OWNERSHIP, Ownership},
+    state::{APPROVED_ADAPTERS, CONFIG, MARKETS, OWNERSHIP, Ownership},
 };
 
 fn exec_at(
@@ -112,7 +112,7 @@ fn cancel_clears_pending() {
 fn only_owner_can_use_owner_entry_points() {
     let (mut deps, env) = setup_nominated();
     let before = ownership(&deps);
-    for sender in ["mallory", "new", "deployer", "governance"] {
+    for sender in ["mallory", "new", "deployer", "governance", "pauser"] {
         for msg in [
             transfer_to("mallory"),
             ExecuteMsg::CancelOwnershipTransfer {},
@@ -172,6 +172,9 @@ fn only_sudo_approves_adapter_code() {
             }
             | OwnerMsg::SetPricing {
                 ..
+            }
+            | OwnerMsg::SetPauser {
+                ..
             },
         )
         | ExecuteMsg::Receive(_)
@@ -193,6 +196,112 @@ fn only_sudo_approves_adapter_code() {
         .collect::<StdResult<Vec<_>>>()
         .unwrap();
     assert_eq!(adapters, vec![(7, "0.1.0".to_string()), (9, "1.0.0".to_string())]);
+}
+
+/// Every owner action, one of each. Exhaustive on purpose: a new action must be added here.
+fn owner_actions(asset: &str) -> Vec<OwnerMsg> {
+    let asset = asset.to_string();
+    let actions = vec![
+        OwnerMsg::Pause {
+            asset: Some(asset.clone()),
+        },
+        OwnerMsg::Resume {
+            asset: Some(asset.clone()),
+        },
+        OwnerMsg::Resume {
+            asset: None,
+        },
+        OwnerMsg::RegisterMarket {
+            asset: cw20_lst(),
+            adapter: "adapter".to_string(),
+            pair: "pair".to_string(),
+            decimals: 6,
+            pricing: true,
+            params: default_params(),
+        },
+        OwnerMsg::SetLimits {
+            asset: asset.clone(),
+            params: default_params(),
+        },
+        OwnerMsg::SetPricing {
+            asset,
+            enabled: true,
+        },
+        OwnerMsg::SetPauser {
+            pauser: Some("mallory".to_string()),
+        },
+    ];
+    for action in &actions {
+        match action {
+            OwnerMsg::Pause {
+                ..
+            }
+            | OwnerMsg::Resume {
+                ..
+            }
+            | OwnerMsg::RegisterMarket {
+                ..
+            }
+            | OwnerMsg::SetLimits {
+                ..
+            }
+            | OwnerMsg::SetPricing {
+                ..
+            }
+            | OwnerMsg::SetPauser {
+                ..
+            } => {},
+        }
+    }
+    actions
+}
+
+#[test]
+fn pauser_can_only_pause() {
+    let (mut deps, env) = setup_open(cw20_lst());
+    let global = OwnerMsg::Pause {
+        asset: None,
+    };
+    let err =
+        exec_at(&mut deps, &env, 1_001, "mallory", ExecuteMsg::Owner(global.clone())).unwrap_err();
+    assert_eq!(err, ContractError::Unauthorized {});
+    exec_at(&mut deps, &env, 1_001, "pauser", ExecuteMsg::Owner(global)).unwrap();
+    assert!(CONFIG.load(&deps.storage).unwrap().intake_paused);
+
+    for action in owner_actions(LST) {
+        let is_pause = matches!(action, OwnerMsg::Pause { .. });
+        let result = exec_at(&mut deps, &env, 1_001, "pauser", ExecuteMsg::Owner(action));
+        if is_pause {
+            result.unwrap();
+            assert!(MARKETS.load(&deps.storage, LST).unwrap().paused);
+        } else {
+            assert_eq!(result.unwrap_err(), ContractError::Unauthorized {});
+        }
+    }
+    for msg in [transfer_to("pauser"), ExecuteMsg::CancelOwnershipTransfer {}] {
+        let err = exec_at(&mut deps, &env, 1_001, "pauser", msg).unwrap_err();
+        assert_eq!(err, ContractError::Unauthorized {});
+    }
+}
+
+#[test]
+fn owner_and_sudo_replace_the_pauser() {
+    let (mut deps, env) = setup();
+    let set = |pauser: Option<&str>| OwnerMsg::SetPauser {
+        pauser: pauser.map(str::to_string),
+    };
+    let pause = || {
+        ExecuteMsg::Owner(OwnerMsg::Pause {
+            asset: None,
+        })
+    };
+    exec_at(&mut deps, &env, 1_001, "owner", ExecuteMsg::Owner(set(Some("second")))).unwrap();
+    exec_at(&mut deps, &env, 1_001, "pauser", pause()).unwrap_err();
+    exec_at(&mut deps, &env, 1_001, "second", pause()).unwrap();
+
+    sudo(deps.as_mut(), env.clone(), SudoMsg::Owner(set(None))).unwrap();
+    exec_at(&mut deps, &env, 1_001, "second", pause()).unwrap_err();
+    exec_at(&mut deps, &env, 1_001, "owner", pause()).unwrap();
 }
 
 #[test]
