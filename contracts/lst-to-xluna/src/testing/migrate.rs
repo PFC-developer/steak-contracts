@@ -59,8 +59,8 @@ fn migrate_translates_legacy_config_and_preserves_other_state() {
     let expected = dump(&deps);
     deps.storage.set(b"config", LEGACY_CONFIG);
 
-    // Both prerelease schemas used 0.1.0, so migration must also work at the same version.
-    assert_eq!(get_contract_version(&deps.storage).unwrap().version, "0.1.0");
+    set_contract_version(&mut deps.storage, CONTRACT_NAME, "0.1.0").unwrap();
+
     run(&mut deps, env.clone()).unwrap();
     assert_eq!(dump(&deps), expected);
     assert_eq!(CONFIG.load(&deps.storage).unwrap(), expected_config);
@@ -85,6 +85,7 @@ fn migrate_accepts_config_between_treasury_removal_and_pauser_addition() {
     let intermediate =
         std::str::from_utf8(LEGACY_CONFIG).unwrap().replace("\"treasury\": \"treasury\",", "");
     deps.storage.set(b"config", intermediate.as_bytes());
+    set_contract_version(&mut deps.storage, CONTRACT_NAME, "0.1.0").unwrap();
     run(&mut deps, env).unwrap();
     assert_eq!(CONFIG.load(&deps.storage).unwrap().pauser, None);
 }
